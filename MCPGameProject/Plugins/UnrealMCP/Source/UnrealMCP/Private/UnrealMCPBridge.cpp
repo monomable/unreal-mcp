@@ -270,6 +270,7 @@ FString UUnrealMCPBridge::ExecuteCommand(const FString& CommandType, const TShar
                      CommandType == TEXT("delete_blueprint_variable") ||
                      CommandType == TEXT("create_blueprint_function") ||
                      CommandType == TEXT("add_blueprint_struct_node") ||
+                     CommandType == TEXT("add_blueprint_cast_node") ||
                      CommandType == TEXT("list_blueprint_graphs") ||
                      CommandType == TEXT("add_blueprint_variable_get_node") ||
                      CommandType == TEXT("add_blueprint_variable_set_node") ||

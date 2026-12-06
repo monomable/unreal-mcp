@@ -18,6 +18,7 @@
 #include "K2Node_FunctionResult.h"
 #include "K2Node_MakeStruct.h"
 #include "K2Node_BreakStruct.h"
+#include "K2Node_DynamicCast.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "GameFramework/InputSettings.h"
@@ -53,6 +54,10 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleCommand(const FSt
     else if (CommandType == TEXT("delete_blueprint_variable"))
     {
         return HandleDeleteBlueprintVariable(Params);
+    }
+    else if (CommandType == TEXT("add_blueprint_cast_node"))
+    {
+        return HandleAddBlueprintCastNode(Params);
     }
     else if (CommandType == TEXT("add_blueprint_struct_node"))
     {
@@ -1957,6 +1962,105 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleAddBlueprintStruc
 
     TArray<TSharedPtr<FJsonValue>> PinsJson;
     for (UEdGraphPin* Pin : NewNode->Pins)
+    {
+        if (Pin)
+        {
+            PinsJson.Add(MakeShared<FJsonValueString>(Pin->PinName.ToString()));
+        }
+    }
+    ResultObj->SetArrayField(TEXT("pins"), PinsJson);
+    return ResultObj;
+}
+
+// ---------------------------------------------------------------------------
+// add_blueprint_cast_node - Cast To <Class> (added 2026-12-07)
+// ---------------------------------------------------------------------------
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleAddBlueprintCastNode(const TSharedPtr<FJsonObject>& Params)
+{
+    FString BlueprintName;
+    if (!Params->TryGetStringField(TEXT("blueprint_name"), BlueprintName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'blueprint_name' parameter"));
+    }
+
+    FString TargetClassName;
+    if (!Params->TryGetStringField(TEXT("target_class"), TargetClassName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'target_class' parameter"));
+    }
+
+    UBlueprint* Blueprint = FUnrealMCPCommonUtils::FindBlueprint(BlueprintName);
+    if (!Blueprint)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
+    }
+
+    FString GraphName;
+    Params->TryGetStringField(TEXT("graph_name"), GraphName);
+    UEdGraph* Graph = FUnrealMCPCommonUtils::FindGraph(Blueprint, GraphName);
+    if (!Graph)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Graph not found: %s"), *GraphName));
+    }
+
+    // Resolve the class: a /Script path, a Blueprint asset name (use its generated
+    // class), or an already-generated class name ending in _C.
+    UClass* TargetClass = LoadClass<UObject>(nullptr, *TargetClassName);
+    if (!TargetClass)
+    {
+        UObject* FoundAsset = FUnrealMCPCommonUtils::FindAssetByNameOrPath(TargetClassName, nullptr);
+        if (UBlueprint* AsBlueprint = Cast<UBlueprint>(FoundAsset))
+        {
+            TargetClass = AsBlueprint->GeneratedClass;
+        }
+        else if (UClass* AsClass = Cast<UClass>(FoundAsset))
+        {
+            TargetClass = AsClass;
+        }
+    }
+    if (!TargetClass && !TargetClassName.EndsWith(TEXT("_C")))
+    {
+        UObject* FoundGenerated = FUnrealMCPCommonUtils::FindAssetByNameOrPath(TargetClassName + TEXT("_C"), nullptr);
+        TargetClass = Cast<UClass>(FoundGenerated);
+    }
+    if (!TargetClass)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(
+            FString::Printf(TEXT("Class not found for cast: %s"), *TargetClassName));
+    }
+
+    FVector2D NodePosition(0.0f, 0.0f);
+    if (Params->HasField(TEXT("node_position")))
+    {
+        NodePosition = FUnrealMCPCommonUtils::GetVector2DFromJson(Params, TEXT("node_position"));
+    }
+
+    bool bIsPure = false;
+    if (Params->HasField(TEXT("is_pure")))
+    {
+        bIsPure = Params->GetBoolField(TEXT("is_pure"));
+    }
+
+    UK2Node_DynamicCast* CastNode = NewObject<UK2Node_DynamicCast>(Graph);
+    CastNode->TargetType = TargetClass;
+    CastNode->SetPurity(bIsPure);
+    CastNode->NodePosX = NodePosition.X;
+    CastNode->NodePosY = NodePosition.Y;
+    Graph->AddNode(CastNode, true);
+    CastNode->CreateNewGuid();
+    CastNode->PostPlacedNewNode();
+    CastNode->AllocateDefaultPins();
+
+    FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetStringField(TEXT("node_id"), CastNode->NodeGuid.ToString());
+    ResultObj->SetStringField(TEXT("target_class"), TargetClass->GetName());
+    ResultObj->SetBoolField(TEXT("is_pure"), bIsPure);
+
+    TArray<TSharedPtr<FJsonValue>> PinsJson;
+    for (UEdGraphPin* Pin : CastNode->Pins)
     {
         if (Pin)
         {

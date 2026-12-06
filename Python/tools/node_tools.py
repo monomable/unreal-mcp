@@ -1084,4 +1084,63 @@ def register_blueprint_node_tools(mcp: FastMCP):
             logger.error(error_msg)
             return {"success": False, "message": error_msg}
 
+    @mcp.tool()
+    def add_blueprint_cast_node(
+        ctx: Context,
+        blueprint_name: str,
+        target_class: str,
+        node_position: list = None,
+        graph_name: str = None,
+        is_pure: bool = False
+    ) -> Dict[str, Any]:
+        """
+        Add a "Cast To <Class>" node to a Blueprint's graph.
+
+        Needed whenever a generic reference (GetOwner, GetPlayerPawn, an Actor pin)
+        has to be narrowed before calling a Blueprint's own functions on it.
+
+        Args:
+            blueprint_name: Name of the target Blueprint
+            target_class: Class to cast to. A Blueprint asset name ("BP_MalePlayer"),
+                          a generated class name ("BP_MalePlayer_C"), or an engine
+                          class path ("/Script/Engine.Character").
+            node_position: Optional [X, Y] position in the graph
+            graph_name: Optional custom function graph to target; defaults to EventGraph
+            is_pure: True makes it a pure cast (no exec pins, no Cast Failed branch)
+
+        Returns:
+            Response with the node ID and the names of its pins, including the
+            "As<Class>" output to wire onward.
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "blueprint_name": blueprint_name,
+                "target_class": target_class,
+                "graph_name": graph_name,
+                "is_pure": is_pure
+            }
+            if node_position is not None:
+                params["node_position"] = node_position
+
+            logger.info(f"Adding Cast To {target_class} node in '{blueprint_name}'")
+            response = unreal.send_command("add_blueprint_cast_node", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            return response
+
+        except Exception as e:
+            error_msg = f"Error adding cast node: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
     logger.info("Blueprint node tools registered successfully")
