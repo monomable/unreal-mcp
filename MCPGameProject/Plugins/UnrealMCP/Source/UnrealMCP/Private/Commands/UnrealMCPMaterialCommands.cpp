@@ -23,6 +23,29 @@
 #include "Materials/MaterialExpressionConstant2Vector.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionConstant4Vector.h"
+#include "Materials/MaterialExpressionLinearInterpolate.h"
+#include "Materials/MaterialExpressionNoise.h"
+#include "Materials/MaterialExpressionOneMinus.h"
+#include "Materials/MaterialExpressionClamp.h"
+#include "Materials/MaterialExpressionPower.h"
+#include "Materials/MaterialExpressionAppendVector.h"
+#include "Materials/MaterialExpressionDotProduct.h"
+#include "Materials/MaterialExpressionCrossProduct.h"
+#include "Materials/MaterialExpressionNormalize.h"
+#include "Materials/MaterialExpressionFrac.h"
+#include "Materials/MaterialExpressionFloor.h"
+#include "Materials/MaterialExpressionCeil.h"
+#include "Materials/MaterialExpressionSine.h"
+#include "Materials/MaterialExpressionCosine.h"
+#include "Materials/MaterialExpressionTime.h"
+#include "Materials/MaterialExpressionWorldPosition.h"
+#include "Materials/MaterialExpressionObjectPositionWS.h"
+#include "Materials/MaterialExpressionVertexNormalWS.h"
+#include "Materials/MaterialExpressionFresnel.h"
+#include "Materials/MaterialExpressionSmoothStep.h"
+#include "Materials/MaterialExpressionStep.h"
+#include "Materials/MaterialExpressionDistance.h"
+#include "Materials/MaterialExpressionCollectionParameter.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "UObject/UObjectGlobals.h"
@@ -138,6 +161,31 @@ UClass* FUnrealMCPMaterialCommands::ResolveExpressionClass(const FString& Expres
         { TEXT("Constant2Vector"), UMaterialExpressionConstant2Vector::StaticClass() },
         { TEXT("Constant3Vector"), UMaterialExpressionConstant3Vector::StaticClass() },
         { TEXT("Constant4Vector"), UMaterialExpressionConstant4Vector::StaticClass() },
+        { TEXT("LinearInterpolate"), UMaterialExpressionLinearInterpolate::StaticClass() },
+        { TEXT("Lerp"), UMaterialExpressionLinearInterpolate::StaticClass() },
+        { TEXT("Noise"), UMaterialExpressionNoise::StaticClass() },
+        { TEXT("OneMinus"), UMaterialExpressionOneMinus::StaticClass() },
+        { TEXT("Clamp"), UMaterialExpressionClamp::StaticClass() },
+        { TEXT("Power"), UMaterialExpressionPower::StaticClass() },
+        { TEXT("AppendVector"), UMaterialExpressionAppendVector::StaticClass() },
+        { TEXT("Append"), UMaterialExpressionAppendVector::StaticClass() },
+        { TEXT("DotProduct"), UMaterialExpressionDotProduct::StaticClass() },
+        { TEXT("CrossProduct"), UMaterialExpressionCrossProduct::StaticClass() },
+        { TEXT("Normalize"), UMaterialExpressionNormalize::StaticClass() },
+        { TEXT("Frac"), UMaterialExpressionFrac::StaticClass() },
+        { TEXT("Floor"), UMaterialExpressionFloor::StaticClass() },
+        { TEXT("Ceil"), UMaterialExpressionCeil::StaticClass() },
+        { TEXT("Sine"), UMaterialExpressionSine::StaticClass() },
+        { TEXT("Cosine"), UMaterialExpressionCosine::StaticClass() },
+        { TEXT("Time"), UMaterialExpressionTime::StaticClass() },
+        { TEXT("WorldPosition"), UMaterialExpressionWorldPosition::StaticClass() },
+        { TEXT("ObjectPosition"), UMaterialExpressionObjectPositionWS::StaticClass() },
+        { TEXT("VertexNormalWS"), UMaterialExpressionVertexNormalWS::StaticClass() },
+        { TEXT("Fresnel"), UMaterialExpressionFresnel::StaticClass() },
+        { TEXT("SmoothStep"), UMaterialExpressionSmoothStep::StaticClass() },
+        { TEXT("Step"), UMaterialExpressionStep::StaticClass() },
+        { TEXT("Distance"), UMaterialExpressionDistance::StaticClass() },
+        { TEXT("CollectionParameter"), UMaterialExpressionCollectionParameter::StaticClass() },
     };
     UClass* const* Found = Lookup.Find(ExpressionType);
     return Found ? *Found : nullptr;

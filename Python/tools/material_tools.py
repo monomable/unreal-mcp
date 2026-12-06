@@ -33,10 +33,16 @@ def register_material_tools(mcp: FastMCP):
 
         Args:
             material_path: Content path of the target Material asset (e.g. "/Game/.../M_Reproject")
-            expression_type: Short type name, e.g. "TextureSampleParameter2D", "VectorParameter",
-                "ScalarParameter", "TextureCoordinate", "ComponentMask", "Add", "Subtract",
-                "Multiply", "Divide", "Abs", "Saturate", "Max", "Min", "If", "Constant",
-                "Constant2Vector", "Constant3Vector", "Constant4Vector"
+            expression_type: Short type name. Supported types:
+                Math: "Add", "Subtract", "Multiply", "Divide", "Abs", "Saturate", "Max", "Min",
+                    "If", "Power", "Clamp", "OneMinus", "Frac", "Floor", "Ceil", "Sine", "Cosine",
+                    "DotProduct", "CrossProduct", "Normalize", "Distance", "Step", "SmoothStep",
+                    "LinearInterpolate" (alias "Lerp"), "AppendVector" (alias "Append")
+                Parameters: "ScalarParameter", "VectorParameter", "TextureSampleParameter2D",
+                    "CollectionParameter"
+                Constants: "Constant", "Constant2Vector", "Constant3Vector", "Constant4Vector"
+                Utility: "TextureCoordinate", "ComponentMask", "Noise", "Time", "Fresnel"
+                World: "WorldPosition", "ObjectPosition", "VertexNormalWS"
             node_name: Unique name to reference this node in later calls (must be unique per material)
             pos_x, pos_y: Graph position (cosmetic only)
             properties: Property name -> value to apply right after creation

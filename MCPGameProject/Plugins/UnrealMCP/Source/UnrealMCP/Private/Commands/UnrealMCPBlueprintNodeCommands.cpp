@@ -89,6 +89,10 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleCommand(const FSt
     {
         return HandleDeleteBlueprintNode(Params);
     }
+    else if (CommandType == TEXT("set_blueprint_node_position"))
+    {
+        return HandleSetBlueprintNodePosition(Params);
+    }
 
     return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Unknown blueprint node command: %s"), *CommandType));
 }
@@ -599,8 +603,14 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleAddBlueprintFunct
                         {
                             bool BoolValue = ParamValue->AsBool();
                             ParamPin->DefaultValue = BoolValue ? TEXT("true") : TEXT("false");
-                            UE_LOG(LogTemp, Display, TEXT("  Set boolean parameter '%s' to: %s"), 
+                            UE_LOG(LogTemp, Display, TEXT("  Set boolean parameter '%s' to: %s"),
                                    *ParamName, *ParamPin->DefaultValue);
+                        }
+                        else if (ParamPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Text)
+                        {
+                            ParamPin->DefaultTextValue = FText::FromString(StringVal);
+                            UE_LOG(LogTemp, Display, TEXT("  Set text parameter '%s' to: '%s'"),
+                                   *ParamName, *StringVal);
                         }
                         else if (ParamPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Struct && ParamPin->PinType.PinSubCategoryObject == TBaseStructure<FVector>::Get())
                         {
@@ -629,6 +639,16 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleAddBlueprintFunct
                                     UE_LOG(LogTemp, Warning, TEXT("Array parameter type not fully supported yet"));
                                 }
                             }
+                        }
+                        else
+                        {
+                            // Covers PC_String, PC_Name, and any other pin type whose default
+                            // is a plain string (e.g. String/Name parameters like PrintString's
+                            // InString or a custom function's Name-typed QuestID) - previously
+                            // fell through unhandled, silently leaving the pin at its default.
+                            ParamPin->DefaultValue = StringVal;
+                            UE_LOG(LogTemp, Display, TEXT("  Set string/name parameter '%s' to: '%s'"),
+                                   *ParamName, *StringVal);
                         }
                     }
                     else if (ParamValue->Type == EJson::Number)
@@ -1119,7 +1139,16 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleFindBlueprintNode
                 PinObj->SetStringField(TEXT("name"), Pin->PinName.ToString());
                 PinObj->SetStringField(TEXT("direction"), Pin->Direction == EGPD_Input ? TEXT("Input") : TEXT("Output"));
                 PinObj->SetStringField(TEXT("category"), Pin->PinType.PinCategory.ToString());
-                PinObj->SetStringField(TEXT("default_value"), Pin->DefaultValue);
+                if (Pin->DefaultObject)
+                {
+                    // Object/Class pins (e.g. CreateWidget's Class, GetComponentByClass's ComponentClass)
+                    // store their literal in DefaultObject, not DefaultValue - DefaultValue stays empty for these.
+                    PinObj->SetStringField(TEXT("default_value"), Pin->DefaultObject->GetPathName());
+                }
+                else
+                {
+                    PinObj->SetStringField(TEXT("default_value"), Pin->DefaultValue);
+                }
 
                 TArray<TSharedPtr<FJsonValue>> LinksArray;
                 for (UEdGraphPin* Linked : Pin->LinkedTo)
@@ -1463,5 +1492,72 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleDeleteBlueprintNo
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetBoolField(TEXT("success"), true);
+    return ResultObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleSetBlueprintNodePosition(const TSharedPtr<FJsonObject>& Params)
+{
+    FString BlueprintName;
+    if (!Params->TryGetStringField(TEXT("blueprint_name"), BlueprintName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'blueprint_name' parameter"));
+    }
+
+    FString NodeId;
+    if (!Params->TryGetStringField(TEXT("node_id"), NodeId))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'node_id' parameter"));
+    }
+
+    if (!Params->HasField(TEXT("node_position")))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'node_position' parameter"));
+    }
+    FVector2D NodePosition = FUnrealMCPCommonUtils::GetVector2DFromJson(Params, TEXT("node_position"));
+
+    FString GraphName;
+    Params->TryGetStringField(TEXT("graph_name"), GraphName);
+
+    UBlueprint* Blueprint = FUnrealMCPCommonUtils::FindBlueprint(BlueprintName);
+    if (!Blueprint)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
+    }
+
+    UEdGraph* TargetGraph = FUnrealMCPCommonUtils::FindGraph(Blueprint, GraphName);
+    if (!TargetGraph)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Graph not found: %s"), *GraphName));
+    }
+
+    UEdGraphNode* Node = nullptr;
+    for (UEdGraphNode* Candidate : TargetGraph->Nodes)
+    {
+        if (Candidate && Candidate->NodeGuid.ToString() == NodeId)
+        {
+            Node = Candidate;
+            break;
+        }
+    }
+
+    if (!Node)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Node not found: %s"), *NodeId));
+    }
+
+    Node->Modify();
+    Node->NodePosX = NodePosition.X;
+    Node->NodePosY = NodePosition.Y;
+
+    // Refresh any already-open graph editor tab so the reposition is visible immediately
+    // instead of only after the next manual click into the graph.
+    TargetGraph->NotifyGraphChanged();
+
+    FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetStringField(TEXT("node_id"), Node->NodeGuid.ToString());
+    ResultObj->SetNumberField(TEXT("pos_x"), Node->NodePosX);
+    ResultObj->SetNumberField(TEXT("pos_y"), Node->NodePosY);
     return ResultObj;
 }

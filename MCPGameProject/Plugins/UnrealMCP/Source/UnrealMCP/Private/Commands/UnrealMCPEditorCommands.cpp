@@ -419,7 +419,8 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleSpawnBlueprintActor(cons
 
     // Resolve via the shared lookup, which accepts a full "/Game/..." path, a bare name
     // under /Game/Blueprints/, or falls back to an asset-registry search by name anywhere
-    // in the project — so blueprints outside /Game/Blueprints/ resolve correctly.
+    // in the project — so blueprints outside /Game/Blueprints/ (e.g. under
+    // /Game/00_OldDate/CombatFury/UC_Assets/Characters/) resolve correctly.
     UBlueprint* Blueprint = FUnrealMCPCommonUtils::FindBlueprint(BlueprintName);
     if (!Blueprint)
     {

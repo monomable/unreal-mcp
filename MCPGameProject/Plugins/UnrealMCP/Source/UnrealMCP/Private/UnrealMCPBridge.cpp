@@ -249,7 +249,9 @@ FString UUnrealMCPBridge::ExecuteCommand(const FString& CommandType, const TShar
                      CommandType == TEXT("compile_blueprint") || 
                      CommandType == TEXT("set_blueprint_property") || 
                      CommandType == TEXT("set_static_mesh_properties") ||
-                     CommandType == TEXT("set_pawn_properties"))
+                     CommandType == TEXT("set_pawn_properties") ||
+                     CommandType == TEXT("get_data_table_row") ||
+                     CommandType == TEXT("set_data_table_row"))
             {
                 ResultJson = BlueprintCommands->HandleCommand(CommandType, Params);
             }
@@ -269,7 +271,8 @@ FString UUnrealMCPBridge::ExecuteCommand(const FString& CommandType, const TShar
                      CommandType == TEXT("break_blueprint_pin_links") ||
                      CommandType == TEXT("delete_blueprint_node") ||
                      CommandType == TEXT("add_blueprint_branch_node") ||
-                     CommandType == TEXT("add_blueprint_sequence_node"))
+                     CommandType == TEXT("add_blueprint_sequence_node") ||
+                     CommandType == TEXT("set_blueprint_node_position"))
             {
                 ResultJson = BlueprintNodeCommands->HandleCommand(CommandType, Params);
             }

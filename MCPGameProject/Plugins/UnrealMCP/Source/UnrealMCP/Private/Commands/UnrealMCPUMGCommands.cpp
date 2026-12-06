@@ -25,6 +25,8 @@
 #include "Kismet/GameplayStatics.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "K2Node_Event.h"
+#include "K2Node_ComponentBoundEvent.h"
+#include "UObject/UnrealType.h"
 
 FUnrealMCPUMGCommands::FUnrealMCPUMGCommands()
 {
@@ -324,17 +326,21 @@ TSharedPtr<FJsonObject> FUnrealMCPUMGCommands::HandleBindWidgetEvent(const TShar
 	TSharedPtr<FJsonObject> Response = MakeShared<FJsonObject>();
 
 	// Get required parameters
+	// NOTE: the Python tool sends "widget_name" for the Widget Blueprint's own name and
+	// "widget_component_name" for the specific component (button, etc.) inside it - the
+	// field names below match that, not the (unrelated) "blueprint_name"/"widget_name"
+	// pair this handler used to read, which meant this command never actually worked.
 	FString BlueprintName;
-	if (!Params->TryGetStringField(TEXT("blueprint_name"), BlueprintName))
+	if (!Params->TryGetStringField(TEXT("widget_name"), BlueprintName))
 	{
-		Response->SetStringField(TEXT("error"), TEXT("Missing blueprint_name parameter"));
+		Response->SetStringField(TEXT("error"), TEXT("Missing widget_name parameter"));
 		return Response;
 	}
 
 	FString WidgetName;
-	if (!Params->TryGetStringField(TEXT("widget_name"), WidgetName))
+	if (!Params->TryGetStringField(TEXT("widget_component_name"), WidgetName))
 	{
-		Response->SetStringField(TEXT("error"), TEXT("Missing widget_name parameter"));
+		Response->SetStringField(TEXT("error"), TEXT("Missing widget_component_name parameter"));
 		return Response;
 	}
 
@@ -345,14 +351,15 @@ TSharedPtr<FJsonObject> FUnrealMCPUMGCommands::HandleBindWidgetEvent(const TShar
 		return Response;
 	}
 
-	// Load the Widget Blueprint
-	const FString BlueprintPath = FString::Printf(TEXT("/Game/Widgets/%s.%s"), *BlueprintName, *BlueprintName);
-	UWidgetBlueprint* WidgetBlueprint = Cast<UWidgetBlueprint>(UEditorAssetLibrary::LoadAsset(BlueprintPath));
+	// Load the Widget Blueprint - search by name instead of assuming the fixed
+	// "/Game/Widgets/" path, which is wrong for every widget in this project.
+	UWidgetBlueprint* WidgetBlueprint = Cast<UWidgetBlueprint>(FUnrealMCPCommonUtils::FindBlueprintByName(BlueprintName));
 	if (!WidgetBlueprint)
 	{
-		Response->SetStringField(TEXT("error"), FString::Printf(TEXT("Failed to load Widget Blueprint: %s"), *BlueprintPath));
+		Response->SetStringField(TEXT("error"), FString::Printf(TEXT("Failed to find Widget Blueprint: %s"), *BlueprintName));
 		return Response;
 	}
+	const FString BlueprintPath = WidgetBlueprint->GetPathName();
 
 	// Create the event graph if it doesn't exist
 	UEdGraph* EventGraph = FBlueprintEditorUtils::FindEventGraph(WidgetBlueprint);
@@ -370,60 +377,29 @@ TSharedPtr<FJsonObject> FUnrealMCPUMGCommands::HandleBindWidgetEvent(const TShar
 		return Response;
 	}
 
-	// Create the event node (e.g., OnClicked for buttons)
-	UK2Node_Event* EventNode = nullptr;
-	
-	// Find existing nodes first
-	TArray<UK2Node_Event*> AllEventNodes;
-	FBlueprintEditorUtils::GetAllNodesOfClass<UK2Node_Event>(WidgetBlueprint, AllEventNodes);
-	
-	for (UK2Node_Event* Node : AllEventNodes)
+	// Bound widget events (e.g. Button.OnClicked) are keyed off the *property* backing
+	// the named widget on the Blueprint's generated class, not just the event name -
+	// CreateNewBoundEventForClass silently does nothing if this is null, which is why
+	// this command previously always failed with "Failed to create event node".
+	FObjectProperty* ComponentProperty = FindFProperty<FObjectProperty>(WidgetBlueprint->SkeletonGeneratedClass, FName(*WidgetName));
+	if (!ComponentProperty)
 	{
-		if (Node->CustomFunctionName == FName(*EventName) && Node->EventReference.GetMemberParentClass() == Widget->GetClass())
-		{
-			EventNode = Node;
-			break;
-		}
+		Response->SetStringField(TEXT("error"), FString::Printf(TEXT("Failed to find a property for widget '%s' on the generated class"), *WidgetName));
+		return Response;
 	}
 
-	// If no existing node, create a new one
+	const UK2Node_ComponentBoundEvent* EventNode = FKismetEditorUtilities::FindBoundEventForComponent(WidgetBlueprint, FName(*EventName), ComponentProperty->GetFName());
+
 	if (!EventNode)
 	{
-		// Calculate position - place it below existing nodes
-		float MaxHeight = 0.0f;
-		for (UEdGraphNode* Node : EventGraph->Nodes)
-		{
-			MaxHeight = FMath::Max(MaxHeight, Node->NodePosY);
-		}
-		
-		const FVector2D NodePos(200, MaxHeight + 200);
-
-		// Call CreateNewBoundEventForClass, which returns void, so we can't capture the return value directly
-		// We'll need to find the node after creating it
 		FKismetEditorUtilities::CreateNewBoundEventForClass(
 			Widget->GetClass(),
 			FName(*EventName),
 			WidgetBlueprint,
-			nullptr  // We don't need a specific property binding
+			ComponentProperty
 		);
 
-		// Now find the newly created node
-		TArray<UK2Node_Event*> UpdatedEventNodes;
-		FBlueprintEditorUtils::GetAllNodesOfClass<UK2Node_Event>(WidgetBlueprint, UpdatedEventNodes);
-		
-		for (UK2Node_Event* Node : UpdatedEventNodes)
-		{
-			if (Node->CustomFunctionName == FName(*EventName) && Node->EventReference.GetMemberParentClass() == Widget->GetClass())
-			{
-				EventNode = Node;
-				
-				// Set position of the node
-				EventNode->NodePosX = NodePos.X;
-				EventNode->NodePosY = NodePos.Y;
-				
-				break;
-			}
-		}
+		EventNode = FKismetEditorUtilities::FindBoundEventForComponent(WidgetBlueprint, FName(*EventName), ComponentProperty->GetFName());
 	}
 
 	if (!EventNode)

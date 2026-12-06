@@ -6,8 +6,10 @@
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
 #include "EdGraph/EdGraphPin.h"
+#include "K2Node.h"
 #include "K2Node_Event.h"
 #include "K2Node_CallFunction.h"
+#include "K2Node_CallArrayFunction.h"
 #include "K2Node_VariableGet.h"
 #include "K2Node_VariableSet.h"
 #include "K2Node_InputAction.h"
@@ -182,7 +184,9 @@ UBlueprint* FUnrealMCPCommonUtils::FindBlueprintByName(const FString& BlueprintN
     // in the project, so callers don't need to know the exact folder.
     FAssetRegistryModule& AssetRegistryModule = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
     TArray<FAssetData> AssetData;
-    AssetRegistryModule.Get().GetAssetsByClass(UBlueprint::StaticClass()->GetClassPathName(), AssetData);
+    // bSearchSubClasses=true - otherwise this only matches plain UBlueprint assets and misses
+    // every subclass (UWidgetBlueprint, UAnimBlueprint, etc.), which is most of the project.
+    AssetRegistryModule.Get().GetAssetsByClass(UBlueprint::StaticClass()->GetClassPathName(), AssetData, true);
 
     const FString TargetName = FPaths::GetBaseFilename(BlueprintName);
     for (const FAssetData& Asset : AssetData)
@@ -349,7 +353,16 @@ UK2Node_CallFunction* FUnrealMCPCommonUtils::CreateFunctionCallNode(UEdGraph* Gr
         return nullptr;
     }
     
-    UK2Node_CallFunction* FunctionNode = NewObject<UK2Node_CallFunction>(Graph);
+    // Functions tagged with "ArrayParm" metadata (UKismetArrayLibrary::Array_Add/Remove/Contains/
+    // etc.) only get their wildcard Array/Item pins resolved via UK2Node_CallArrayFunction's
+    // NotifyPinConnectionListChanged override. A plain UK2Node_CallFunction has no such override,
+    // so those pins stay stuck as unresolved wildcards forever - even after linking - and the
+    // Blueprint fails to compile with "type could not be determined" errors. Map/Set library
+    // functions (Map_Add, Map_Find, etc.) don't need this: their wildcard resolution is generic,
+    // built directly into the base UK2Node_CallFunction.
+    UK2Node_CallFunction* FunctionNode = Function->HasMetaData(TEXT("ArrayParm"))
+        ? static_cast<UK2Node_CallFunction*>(NewObject<UK2Node_CallArrayFunction>(Graph))
+        : NewObject<UK2Node_CallFunction>(Graph);
     FunctionNode->SetFromFunction(Function);
     FunctionNode->NodePosX = Position.X;
     FunctionNode->NodePosY = Position.Y;
@@ -511,13 +524,46 @@ bool FUnrealMCPCommonUtils::ConnectGraphNodes(UEdGraph* Graph, UEdGraphNode* Sou
     
     UEdGraphPin* SourcePin = FindPin(SourceNode, SourcePinName, EGPD_Output);
     UEdGraphPin* TargetPin = FindPin(TargetNode, TargetPinName, EGPD_Input);
-    
+
     if (SourcePin && TargetPin)
     {
-        SourcePin->MakeLinkTo(TargetPin);
-        return true;
+        // Go through the schema (the same path the editor uses when you drag a wire) instead of a
+        // raw Pin->MakeLinkTo. Wildcard/CustomThunk nodes (Map_Find, Map_Values, Array_Add, etc.)
+        // rely on the PinConnectionListChanged notification the schema fires after linking to
+        // actually resolve their wildcard pin types - a raw MakeLinkTo leaves them unresolved and
+        // the Blueprint fails to compile with "type could not be determined" errors.
+        const UEdGraphSchema* Schema = Graph->GetSchema();
+        bool bConnected = false;
+        if (Schema)
+        {
+            bConnected = Schema->TryCreateConnection(SourcePin, TargetPin);
+        }
+        else
+        {
+            SourcePin->MakeLinkTo(TargetPin);
+            bConnected = true;
+        }
+
+        if (bConnected)
+        {
+            // PinConnectionListChanged alone doesn't reliably make wildcard/CustomThunk nodes
+            // (Array_Add, Map_Find, etc.) re-derive their wildcard pin types from the pins they're
+            // now linked to. Reconstructing both endpoints after linking forces that re-derivation
+            // while preserving the links just made, matching what happens when a wire is dragged
+            // and dropped in the graph editor.
+            if (UK2Node* SourceK2Node = Cast<UK2Node>(SourceNode))
+            {
+                SourceK2Node->ReconstructNode();
+            }
+            if (UK2Node* TargetK2Node = Cast<UK2Node>(TargetNode))
+            {
+                TargetK2Node->ReconstructNode();
+            }
+        }
+
+        return bConnected;
     }
-    
+
     return false;
 }
 

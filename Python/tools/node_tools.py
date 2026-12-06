@@ -840,4 +840,55 @@ def register_blueprint_node_tools(mcp: FastMCP):
             logger.error(error_msg)
             return {"success": False, "message": error_msg}
 
+    @mcp.tool()
+    def set_blueprint_node_position(
+        ctx: Context,
+        blueprint_name: str,
+        node_id: str,
+        node_position,
+        graph_name: str = None
+    ) -> Dict[str, Any]:
+        """
+        Move an existing node to a new position in a Blueprint's graph.
+
+        Args:
+            blueprint_name: Name of the target Blueprint
+            node_id: ID of the node to move
+            node_position: [X, Y] position to move the node to
+            graph_name: Optional name of a custom function graph to target (e.g. "Enable").
+                        Defaults to the main EventGraph if omitted.
+
+        Returns:
+            Response containing the node ID and the position it was moved to
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            params = {
+                "blueprint_name": blueprint_name,
+                "node_id": node_id,
+                "node_position": node_position,
+                "graph_name": graph_name
+            }
+
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            logger.info(f"Moving node '{node_id}' in blueprint '{blueprint_name}' to {node_position}")
+            response = unreal.send_command("set_blueprint_node_position", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            logger.info(f"Set node position response: {response}")
+            return response
+
+        except Exception as e:
+            error_msg = f"Error setting node position: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
     logger.info("Blueprint node tools registered successfully")

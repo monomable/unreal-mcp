@@ -12,6 +12,7 @@
 #include "Components/SphereComponent.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
+#include "Kismet2/CompilerResultsLog.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/SCS_Node.h"
 #include "UObject/Field.h"
@@ -20,6 +21,10 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Pawn.h"
+#include "Engine/DataTable.h"
+#include "JsonObjectConverter.h"
+#include "UObject/UnrealType.h"
+#include "UObject/SavePackage.h"
 
 FUnrealMCPBlueprintCommands::FUnrealMCPBlueprintCommands()
 {
@@ -59,7 +64,15 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleCommand(const FString
     {
         return HandleSetPawnProperties(Params);
     }
-    
+    else if (CommandType == TEXT("get_data_table_row"))
+    {
+        return HandleGetDataTableRow(Params);
+    }
+    else if (CommandType == TEXT("set_data_table_row"))
+    {
+        return HandleSetDataTableRow(Params);
+    }
+
     return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Unknown blueprint command: %s"), *CommandType));
 }
 
@@ -619,8 +632,9 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleSetComponentProperty(
                         if (EnumValue != INDEX_NONE)
                         {
                             UE_LOG(LogTemp, Log, TEXT("SetComponentProperty - Found enum value: %lld"), EnumValue);
+                            void* PropertyAddr = EnumProp->ContainerPtrToValuePtr<void>(ComponentTemplate);
                             EnumProp->GetUnderlyingProperty()->SetIntPropertyValue(
-                                ComponentTemplate, 
+                                PropertyAddr,
                                 EnumValue
                             );
                             bSuccess = true;
@@ -653,8 +667,9 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleSetComponentProperty(
                     // Allow setting enum by integer value
                     int64 EnumValue = JsonValue->AsNumber();
                     UE_LOG(LogTemp, Log, TEXT("SetComponentProperty - Setting enum from number: %lld"), EnumValue);
+                    void* PropertyAddr = EnumProp->ContainerPtrToValuePtr<void>(ComponentTemplate);
                     EnumProp->GetUnderlyingProperty()->SetIntPropertyValue(
-                        ComponentTemplate, 
+                        PropertyAddr,
                         EnumValue
                     );
                     bSuccess = true;
@@ -678,13 +693,15 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleSetComponentProperty(
                     
                     if (NumericProp->IsInteger())
                     {
-                        NumericProp->SetIntPropertyValue(ComponentTemplate, (int64)Value);
+                        void* PropertyAddr = NumericProp->ContainerPtrToValuePtr<void>(ComponentTemplate);
+                        NumericProp->SetIntPropertyValue(PropertyAddr, (int64)Value);
                         UE_LOG(LogTemp, Log, TEXT("SetComponentProperty - Set integer value: %lld"), (int64)Value);
                         bSuccess = true;
                     }
                     else if (NumericProp->IsFloatingPoint())
                     {
-                        NumericProp->SetFloatingPointPropertyValue(ComponentTemplate, Value);
+                        void* PropertyAddr = NumericProp->ContainerPtrToValuePtr<void>(ComponentTemplate);
+                        NumericProp->SetFloatingPointPropertyValue(PropertyAddr, Value);
                         UE_LOG(LogTemp, Log, TEXT("SetComponentProperty - Set float value: %f"), Value);
                         bSuccess = true;
                     }
@@ -837,12 +854,57 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleCompileBlueprint(cons
         return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
     }
 
-    // Compile the blueprint
-    FKismetEditorUtilities::CompileBlueprint(Blueprint);
+    // Compile the blueprint and actually capture the results - a bare CompileBlueprint() call
+    // with no results log silently swallows errors, so this previously always reported
+    // "compiled: true" even when the Blueprint had fatal compile errors.
+    FCompilerResultsLog ResultsLog;
+    ResultsLog.bLogInfoOnly = false;
+    FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::None, &ResultsLog);
+
+    TArray<TSharedPtr<FJsonValue>> ErrorMessages;
+    TArray<TSharedPtr<FJsonValue>> WarningMessages;
+    for (const TSharedRef<FTokenizedMessage>& Message : ResultsLog.Messages)
+    {
+        if (Message->GetSeverity() == EMessageSeverity::Error)
+        {
+            ErrorMessages.Add(MakeShared<FJsonValueString>(Message->ToText().ToString()));
+        }
+        else if (Message->GetSeverity() == EMessageSeverity::Warning)
+        {
+            WarningMessages.Add(MakeShared<FJsonValueString>(Message->ToText().ToString()));
+        }
+    }
+
+    const bool bSuccess = (ResultsLog.NumErrors == 0) && (Blueprint->Status != BS_Error);
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("name"), BlueprintName);
-    ResultObj->SetBoolField(TEXT("compiled"), true);
+    ResultObj->SetBoolField(TEXT("compiled"), bSuccess);
+    ResultObj->SetNumberField(TEXT("num_errors"), ResultsLog.NumErrors);
+    ResultObj->SetNumberField(TEXT("num_warnings"), ResultsLog.NumWarnings);
+    if (ErrorMessages.Num() > 0)
+    {
+        ResultObj->SetArrayField(TEXT("errors"), ErrorMessages);
+    }
+    if (WarningMessages.Num() > 0)
+    {
+        ResultObj->SetArrayField(TEXT("warnings"), WarningMessages);
+    }
+
+    if (!bSuccess)
+    {
+        // Surface via the standard success/error protocol so the outer command dispatcher
+        // (UnrealMCPBridge::ExecuteCommand) reports this as a failed command instead of masking
+        // it behind a 200-OK-shaped "compiled": false the caller could miss.
+        ResultObj->SetBoolField(TEXT("success"), false);
+        FString CombinedError = ErrorMessages.Num() > 0 ? ErrorMessages[0]->AsString() : TEXT("Blueprint compile failed");
+        if (ErrorMessages.Num() > 1)
+        {
+            CombinedError += FString::Printf(TEXT(" (and %d more error%s)"), ErrorMessages.Num() - 1, ErrorMessages.Num() - 1 == 1 ? TEXT("") : TEXT("s"));
+        }
+        ResultObj->SetStringField(TEXT("error"), CombinedError);
+    }
+
     return ResultObj;
 }
 
@@ -1096,5 +1158,126 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleSetPawnProperties(con
     ResponseObj->SetStringField(TEXT("blueprint"), BlueprintName);
     ResponseObj->SetBoolField(TEXT("success"), bAnyPropertiesSet);
     ResponseObj->SetObjectField(TEXT("results"), ResultsObj);
+    return ResponseObj;
+}
+
+namespace
+{
+    // Loads a DataTable from a plain path (e.g. "/Game/.../DT_Foo") or a full
+    // object path (e.g. "/Game/.../DT_Foo.DT_Foo") - accepts whichever form the caller sent.
+    UDataTable* LoadDataTableFromPath(const FString& DataTablePath)
+    {
+        UDataTable* DataTable = LoadObject<UDataTable>(nullptr, *DataTablePath);
+        if (!DataTable)
+        {
+            FString AssetName = FPaths::GetCleanFilename(DataTablePath);
+            FString FullObjectPath = FString::Printf(TEXT("%s.%s"), *DataTablePath, *AssetName);
+            DataTable = LoadObject<UDataTable>(nullptr, *FullObjectPath);
+        }
+        return DataTable;
+    }
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleGetDataTableRow(const TSharedPtr<FJsonObject>& Params)
+{
+    FString DataTablePath;
+    if (!Params->TryGetStringField(TEXT("data_table_path"), DataTablePath))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'data_table_path' parameter"));
+    }
+
+    FString RowName;
+    if (!Params->TryGetStringField(TEXT("row_name"), RowName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'row_name' parameter"));
+    }
+
+    UDataTable* DataTable = LoadDataTableFromPath(DataTablePath);
+    if (!DataTable)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("DataTable not found: %s"), *DataTablePath));
+    }
+
+    uint8* RowPtr = DataTable->FindRowUnchecked(FName(*RowName));
+    if (!RowPtr)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Row not found: %s"), *RowName));
+    }
+
+    const UScriptStruct* RowStruct = DataTable->GetRowStruct();
+    TSharedRef<FJsonObject> RowJsonObject = MakeShared<FJsonObject>();
+    if (!FJsonObjectConverter::UStructToJsonObject(RowStruct, RowPtr, RowJsonObject, 0, 0))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to convert row to JSON"));
+    }
+
+    TSharedPtr<FJsonObject> ResponseObj = MakeShared<FJsonObject>();
+    ResponseObj->SetStringField(TEXT("data_table_path"), DataTablePath);
+    ResponseObj->SetStringField(TEXT("row_name"), RowName);
+    ResponseObj->SetStringField(TEXT("row_struct"), RowStruct->GetName());
+    ResponseObj->SetObjectField(TEXT("row_data"), RowJsonObject);
+    return ResponseObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleSetDataTableRow(const TSharedPtr<FJsonObject>& Params)
+{
+    FString DataTablePath;
+    if (!Params->TryGetStringField(TEXT("data_table_path"), DataTablePath))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'data_table_path' parameter"));
+    }
+
+    FString RowName;
+    if (!Params->TryGetStringField(TEXT("row_name"), RowName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'row_name' parameter"));
+    }
+
+    const TSharedPtr<FJsonObject>* RowDataObj;
+    if (!Params->TryGetObjectField(TEXT("row_data"), RowDataObj))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'row_data' parameter"));
+    }
+
+    UDataTable* DataTable = LoadDataTableFromPath(DataTablePath);
+    if (!DataTable)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("DataTable not found: %s"), *DataTablePath));
+    }
+
+    uint8* RowPtr = DataTable->FindRowUnchecked(FName(*RowName));
+    if (!RowPtr)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Row not found: %s"), *RowName));
+    }
+
+    const UScriptStruct* RowStruct = DataTable->GetRowStruct();
+
+    // Only the fields present in row_data are touched - every other field on the
+    // row keeps its existing value (this is a patch, not a full row replacement).
+    if (!FJsonObjectConverter::JsonObjectToUStruct(RowDataObj->ToSharedRef(), RowStruct, RowPtr, 0, 0))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to apply row_data onto the row (check field names/types match the struct)"));
+    }
+
+    DataTable->Modify();
+    UPackage* Package = DataTable->GetOutermost();
+    Package->MarkPackageDirty();
+
+    FString PackageFileName = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
+    FSavePackageArgs SaveArgs;
+    SaveArgs.TopLevelFlags = RF_Standalone;
+    SaveArgs.Error = GError;
+    bool bSaved = UPackage::SavePackage(Package, DataTable, *PackageFileName, SaveArgs);
+
+    TSharedRef<FJsonObject> UpdatedRowJsonObject = MakeShared<FJsonObject>();
+    FJsonObjectConverter::UStructToJsonObject(RowStruct, RowPtr, UpdatedRowJsonObject, 0, 0);
+
+    TSharedPtr<FJsonObject> ResponseObj = MakeShared<FJsonObject>();
+    ResponseObj->SetStringField(TEXT("data_table_path"), DataTablePath);
+    ResponseObj->SetStringField(TEXT("row_name"), RowName);
+    ResponseObj->SetBoolField(TEXT("success"), true);
+    ResponseObj->SetBoolField(TEXT("saved"), bSaved);
+    ResponseObj->SetObjectField(TEXT("row_data"), UpdatedRowJsonObject);
     return ResponseObj;
 } 

@@ -416,5 +416,92 @@ def register_blueprint_tools(mcp: FastMCP):
             error_msg = f"Error setting pawn properties: {e}"
             logger.error(error_msg)
             return {"success": False, "message": error_msg}
-    
+
+    @mcp.tool()
+    def get_data_table_row(
+        ctx: Context,
+        data_table_path: str,
+        row_name: str
+    ) -> Dict[str, Any]:
+        """Read a single row's current field values from a DataTable asset.
+
+        data_table_path: content path to the DataTable (e.g. "/Game/.../DT_QuestDefinitions").
+        row_name: the row's Row Name.
+
+        Field keys in the returned row_data are the struct's real (reflection) property
+        names - for a UserDefinedStruct these include the GUID suffix Unreal generates
+        internally (e.g. "RequiredCount_26_41A1B65F...").
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "data_table_path": data_table_path,
+                "row_name": row_name
+            }
+
+            logger.info(f"Getting DataTable row '{row_name}' from {data_table_path}")
+            response = unreal.send_command("get_data_table_row", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            return response
+
+        except Exception as e:
+            error_msg = f"Error getting DataTable row: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
+    @mcp.tool()
+    def set_data_table_row(
+        ctx: Context,
+        data_table_path: str,
+        row_name: str,
+        row_data: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Patch fields on an existing DataTable row (does not create new rows).
+
+        data_table_path: content path to the DataTable (e.g. "/Game/.../DT_QuestDefinitions").
+        row_name: the row's Row Name (must already exist).
+        row_data: field-name -> value pairs to set. Only fields you include are touched;
+            everything else on the row is left as-is. Use the real (reflection) property
+            names as returned by get_data_table_row - for a UserDefinedStruct these
+            include the GUID suffix (e.g. "bRequiresTurnIn_19_D33CDCF9...": true). Nested
+            struct/array fields are plain JSON objects/arrays of the same shape.
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "data_table_path": data_table_path,
+                "row_name": row_name,
+                "row_data": row_data
+            }
+
+            logger.info(f"Setting DataTable row '{row_name}' on {data_table_path}: {row_data}")
+            response = unreal.send_command("set_data_table_row", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            return response
+
+        except Exception as e:
+            error_msg = f"Error setting DataTable row: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
     logger.info("Blueprint tools registered successfully") 
