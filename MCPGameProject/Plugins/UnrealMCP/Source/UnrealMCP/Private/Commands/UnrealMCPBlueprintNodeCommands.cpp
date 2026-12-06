@@ -16,6 +16,8 @@
 #include "K2Node_Variable.h"
 #include "K2Node_FunctionEntry.h"
 #include "K2Node_FunctionResult.h"
+#include "K2Node_MakeStruct.h"
+#include "K2Node_BreakStruct.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "GameFramework/InputSettings.h"
@@ -51,6 +53,10 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleCommand(const FSt
     else if (CommandType == TEXT("delete_blueprint_variable"))
     {
         return HandleDeleteBlueprintVariable(Params);
+    }
+    else if (CommandType == TEXT("add_blueprint_struct_node"))
+    {
+        return HandleAddBlueprintStructNode(Params);
     }
     else if (CommandType == TEXT("create_blueprint_function"))
     {
@@ -404,6 +410,31 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleAddBlueprintFunct
             }
         }
         
+        // Blueprint classes: "BP_MalePlayer" is the asset; the UClass is "BP_MalePlayer_C".
+        // Resolve the asset and use its generated class so custom events and Blueprint
+        // functions can be called cross-Blueprint. (2026-12-06)
+        if (!TargetClass)
+        {
+            UObject* FoundAsset = FUnrealMCPCommonUtils::FindAssetByNameOrPath(Target, nullptr);
+            if (UBlueprint* AsBlueprint = Cast<UBlueprint>(FoundAsset))
+            {
+                TargetClass = AsBlueprint->GeneratedClass;
+            }
+            else if (UClass* AsClass = Cast<UClass>(FoundAsset))
+            {
+                TargetClass = AsClass;
+            }
+
+            if (!TargetClass && !Target.EndsWith(TEXT("_C")))
+            {
+                UObject* FoundGenerated = FUnrealMCPCommonUtils::FindAssetByNameOrPath(Target + TEXT("_C"), nullptr);
+                TargetClass = Cast<UClass>(FoundGenerated);
+            }
+
+            UE_LOG(LogTemp, Display, TEXT("Blueprint class lookup for '%s': %s"),
+                   *Target, TargetClass ? TEXT("Found") : TEXT("Not found"));
+        }
+
         // Special case handling for common classes like UGameplayStatics
         if (!TargetClass && Target == TEXT("UGameplayStatics"))
         {
@@ -1820,5 +1851,118 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleCreateBlueprintFu
     }
     ResultObj->SetArrayField(TEXT("outputs"), OutputsJson);
 
+    return ResultObj;
+}
+
+// ---------------------------------------------------------------------------
+// add_blueprint_struct_node - Make/Break Struct nodes (added 2026-12-06)
+// ---------------------------------------------------------------------------
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleAddBlueprintStructNode(const TSharedPtr<FJsonObject>& Params)
+{
+    FString BlueprintName;
+    if (!Params->TryGetStringField(TEXT("blueprint_name"), BlueprintName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'blueprint_name' parameter"));
+    }
+
+    FString StructType;
+    if (!Params->TryGetStringField(TEXT("struct_type"), StructType))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'struct_type' parameter"));
+    }
+
+    FString Operation;
+    if (!Params->TryGetStringField(TEXT("operation"), Operation))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'operation' parameter (Make or Break)"));
+    }
+
+    const bool bMake = Operation.Equals(TEXT("Make"), ESearchCase::IgnoreCase);
+    const bool bBreak = Operation.Equals(TEXT("Break"), ESearchCase::IgnoreCase);
+    if (!bMake && !bBreak)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(
+            FString::Printf(TEXT("Unknown operation '%s' (expected Make or Break)"), *Operation));
+    }
+
+    UBlueprint* Blueprint = FUnrealMCPCommonUtils::FindBlueprint(BlueprintName);
+    if (!Blueprint)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
+    }
+
+    FString GraphName;
+    Params->TryGetStringField(TEXT("graph_name"), GraphName);
+    UEdGraph* Graph = FUnrealMCPCommonUtils::FindGraph(Blueprint, GraphName);
+    if (!Graph)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Graph not found: %s"), *GraphName));
+    }
+
+    // Accept a bare struct name, a full path, or the "Struct:Foo" form used by the
+    // pin-type parser, so callers can pass the same string everywhere.
+    FString StructLookup = StructType;
+    FString Prefix;
+    FString Payload;
+    if (StructLookup.Split(TEXT(":"), &Prefix, &Payload) && Prefix.Equals(TEXT("Struct"), ESearchCase::IgnoreCase))
+    {
+        StructLookup = Payload;
+    }
+
+    UObject* FoundStruct = FUnrealMCPCommonUtils::FindAssetByNameOrPath(StructLookup, UScriptStruct::StaticClass());
+    UScriptStruct* Struct = Cast<UScriptStruct>(FoundStruct);
+    if (!Struct)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Struct not found: %s"), *StructType));
+    }
+
+    FVector2D NodePosition(0.0f, 0.0f);
+    if (Params->HasField(TEXT("node_position")))
+    {
+        NodePosition = FUnrealMCPCommonUtils::GetVector2DFromJson(Params, TEXT("node_position"));
+    }
+
+    UK2Node* NewNode = nullptr;
+    if (bMake)
+    {
+        UK2Node_MakeStruct* MakeNode = NewObject<UK2Node_MakeStruct>(Graph);
+        MakeNode->StructType = Struct;
+        // Without this the node is treated as a legacy one and shows the
+        // "override pin" deprecation state in the editor.
+        MakeNode->bMadeAfterOverridePinRemoval = true;
+        NewNode = MakeNode;
+    }
+    else
+    {
+        UK2Node_BreakStruct* BreakNode = NewObject<UK2Node_BreakStruct>(Graph);
+        BreakNode->StructType = Struct;
+        BreakNode->bMadeAfterOverridePinRemoval = true;
+        NewNode = BreakNode;
+    }
+
+    NewNode->NodePosX = NodePosition.X;
+    NewNode->NodePosY = NodePosition.Y;
+    Graph->AddNode(NewNode, true);
+    NewNode->CreateNewGuid();
+    NewNode->PostPlacedNewNode();
+    NewNode->AllocateDefaultPins();
+
+    FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetStringField(TEXT("node_id"), NewNode->NodeGuid.ToString());
+    ResultObj->SetStringField(TEXT("operation"), bMake ? TEXT("Make") : TEXT("Break"));
+    ResultObj->SetStringField(TEXT("struct_type"), Struct->GetName());
+
+    TArray<TSharedPtr<FJsonValue>> PinsJson;
+    for (UEdGraphPin* Pin : NewNode->Pins)
+    {
+        if (Pin)
+        {
+            PinsJson.Add(MakeShared<FJsonValueString>(Pin->PinName.ToString()));
+        }
+    }
+    ResultObj->SetArrayField(TEXT("pins"), PinsJson);
     return ResultObj;
 }

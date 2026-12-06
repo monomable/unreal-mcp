@@ -134,7 +134,9 @@ def register_blueprint_node_tools(mcp: FastMCP):
 
         Args:
             blueprint_name: Name of the target Blueprint
-            target: Target object for the function (component name or self)
+            target: Target object for the function. "self", a component name, an engine
+                    class (e.g. "KismetArrayLibrary", "KismetMathLibrary"), or a Blueprint
+                    asset name (e.g. "BP_MalePlayer") to call its functions and custom events.
             function_name: Name of the function to call
             params: Optional parameters to set on the function node
             node_position: Optional [X, Y] position in the graph
@@ -1022,6 +1024,63 @@ def register_blueprint_node_tools(mcp: FastMCP):
 
         except Exception as e:
             error_msg = f"Error creating blueprint function: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
+    @mcp.tool()
+    def add_blueprint_struct_node(
+        ctx: Context,
+        blueprint_name: str,
+        struct_type: str,
+        operation: str,
+        node_position: list = None,
+        graph_name: str = None
+    ) -> Dict[str, Any]:
+        """
+        Add a Make Struct or Break Struct node to a Blueprint's graph.
+
+        Make gives one input pin per struct field plus a struct output.
+        Break takes a struct input and gives one output pin per field.
+
+        Args:
+            blueprint_name: Name of the target Blueprint
+            struct_type: Struct asset name, full path, or "Struct:Name"
+            operation: "Make" or "Break"
+            node_position: Optional [X, Y] position in the graph
+            graph_name: Optional custom function graph to target; defaults to EventGraph
+
+        Returns:
+            Response with the node ID and the names of every pin it created,
+            so the field pins can be wired straight away.
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "blueprint_name": blueprint_name,
+                "struct_type": struct_type,
+                "operation": operation,
+                "graph_name": graph_name
+            }
+            if node_position is not None:
+                params["node_position"] = node_position
+
+            logger.info(f"Adding {operation} Struct node for '{struct_type}' in '{blueprint_name}'")
+            response = unreal.send_command("add_blueprint_struct_node", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            return response
+
+        except Exception as e:
+            error_msg = f"Error adding struct node: {e}"
             logger.error(error_msg)
             return {"success": False, "message": error_msg}
 
