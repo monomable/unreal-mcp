@@ -250,6 +250,8 @@ FString UUnrealMCPBridge::ExecuteCommand(const FString& CommandType, const TShar
                      CommandType == TEXT("set_blueprint_property") || 
                      CommandType == TEXT("set_static_mesh_properties") ||
                      CommandType == TEXT("set_pawn_properties") ||
+                     CommandType == TEXT("create_user_defined_struct") ||
+                     CommandType == TEXT("add_struct_variable") ||
                      CommandType == TEXT("get_data_table_row") ||
                      CommandType == TEXT("set_data_table_row"))
             {
@@ -265,6 +267,8 @@ FString UUnrealMCPBridge::ExecuteCommand(const FString& CommandType, const TShar
                      CommandType == TEXT("add_blueprint_function_node") ||
                      CommandType == TEXT("add_blueprint_get_component_node") ||
                      CommandType == TEXT("add_blueprint_variable") ||
+                     CommandType == TEXT("delete_blueprint_variable") ||
+                     CommandType == TEXT("create_blueprint_function") ||
                      CommandType == TEXT("list_blueprint_graphs") ||
                      CommandType == TEXT("add_blueprint_variable_get_node") ||
                      CommandType == TEXT("add_blueprint_variable_set_node") ||

@@ -245,19 +245,34 @@ def register_blueprint_node_tools(mcp: FastMCP):
         blueprint_name: str,
         variable_name: str,
         variable_type: str,
-        is_exposed: bool = False
+        is_exposed: bool = False,
+        container_type: str = None,
+        map_value_type: str = None,
+        default_value: str = None
     ) -> Dict[str, Any]:
         """
         Add a variable to a Blueprint.
-        
+
         Args:
             blueprint_name: Name of the target Blueprint
             variable_name: Name of the variable
-            variable_type: Type of the variable (Boolean, Integer, Float, Vector, etc.)
+            variable_type: Type of the variable.
+                Primitives: Boolean, Byte, Integer, Integer64, Float, String, Name, Text.
+                Built-in structs: Vector, Vector2D, Rotator, Transform, LinearColor, Color.
+                Asset-backed, by full path or bare asset name:
+                    "Struct:S_PlayerSaveData" / "Struct:/Game/Dev/Data/S_PlayerSaveData"
+                    "Enum:E_FlightPhase"
+                    "Object:/Script/Engine.StaticMesh" / "Object:BP_MalePlayer"
+                    "Class:...", "SoftObject:...", "SoftClass:...", "Interface:..."
+                Shorthand "Name[]" equals type "Name" with container_type "Array".
             is_exposed: Whether to expose the variable to the editor
-            
+            container_type: None/"Array"/"Set"/"Map" (default: a single value)
+            map_value_type: Value type when container_type is "Map"
+            default_value: Literal default, in the string form the editor stores
+
         Returns:
-            Response indicating success or failure
+            The created variable plus the resolved pin_category / pin_sub_category /
+            container, so the caller can confirm the type came out as intended.
         """
         from unreal_mcp_server import get_unreal_connection
         
@@ -268,6 +283,12 @@ def register_blueprint_node_tools(mcp: FastMCP):
                 "variable_type": variable_type,
                 "is_exposed": is_exposed
             }
+            if container_type is not None:
+                params["container_type"] = container_type
+            if map_value_type is not None:
+                params["map_value_type"] = map_value_type
+            if default_value is not None:
+                params["default_value"] = default_value
             
             unreal = get_unreal_connection()
             if not unreal:
@@ -888,6 +909,119 @@ def register_blueprint_node_tools(mcp: FastMCP):
 
         except Exception as e:
             error_msg = f"Error setting node position: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
+    @mcp.tool()
+    def delete_blueprint_variable(
+        ctx: Context,
+        blueprint_name: str,
+        variable_name: str
+    ) -> Dict[str, Any]:
+        """
+        Delete a member variable from a Blueprint.
+
+        Existing Get/Set nodes for that variable are left behind as error nodes,
+        exactly as deleting it in the editor does. The response reports how many
+        there were in orphaned_node_count, so they can be fixed or removed.
+
+        Args:
+            blueprint_name: Name of the target Blueprint
+            variable_name: Name of the variable to remove
+
+        Returns:
+            Response with a deleted flag and orphaned_node_count
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "blueprint_name": blueprint_name,
+                "variable_name": variable_name
+            }
+
+            logger.info(f"Deleting variable '{variable_name}' from blueprint '{blueprint_name}'")
+            response = unreal.send_command("delete_blueprint_variable", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            return response
+
+        except Exception as e:
+            error_msg = f"Error deleting variable: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
+    @mcp.tool()
+    def create_blueprint_function(
+        ctx: Context,
+        blueprint_name: str,
+        function_name: str,
+        inputs: List[Dict[str, Any]] = None,
+        outputs: List[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """
+        Create a new function graph on a Blueprint, with typed input and output pins.
+
+        Use this instead of a custom event whenever the function must RETURN a value:
+        custom events cannot have outputs.
+
+        The new graph contains a wired entry -> result pair, so it compiles right away.
+        Fill in the body afterwards with the node tools, passing graph_name=function_name.
+
+        Args:
+            blueprint_name: Name of the target Blueprint
+            function_name: Name of the new function (must not already exist)
+            inputs: List of {"name": str, "type": str, "container_type": str (optional),
+                    "map_value_type": str (optional)}
+            outputs: Same shape as inputs
+
+        Type strings accept:
+                Primitives: Boolean, Byte, Integer, Integer64, Float, String, Name, Text.
+                Built-in structs: Vector, Vector2D, Rotator, Transform, LinearColor, Color.
+                Asset-backed, by full path or bare asset name:
+                    "Struct:S_PlayerSaveData" / "Struct:/Game/Dev/Data/S_PlayerSaveData"
+                    "Enum:E_FlightPhase"
+                    "Object:/Script/Engine.StaticMesh" / "Object:BP_MalePlayer"
+                    "Class:...", "SoftObject:...", "SoftClass:...", "Interface:..."
+                Shorthand "Name[]" equals type "Name" with container_type "Array".
+
+        Returns:
+            Response with the created graph name and the input/output names added
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "blueprint_name": blueprint_name,
+                "function_name": function_name,
+                "inputs": inputs or [],
+                "outputs": outputs or []
+            }
+
+            logger.info(f"Creating function '{function_name}' on blueprint '{blueprint_name}'")
+            response = unreal.send_command("create_blueprint_function", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            return response
+
+        except Exception as e:
+            error_msg = f"Error creating blueprint function: {e}"
             logger.error(error_msg)
             return {"success": False, "message": error_msg}
 

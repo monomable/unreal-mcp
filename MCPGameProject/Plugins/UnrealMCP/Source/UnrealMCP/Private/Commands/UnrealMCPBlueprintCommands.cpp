@@ -3,6 +3,9 @@
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Factories/BlueprintFactory.h"
+#include "Factories/StructureFactory.h"
+#include "Engine/UserDefinedStruct.h"
+#include "Kismet2/StructureEditorUtils.h"
 #include "EdGraphSchema_K2.h"
 #include "K2Node_Event.h"
 #include "K2Node_VariableGet.h"
@@ -63,6 +66,14 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleCommand(const FString
     else if (CommandType == TEXT("set_pawn_properties"))
     {
         return HandleSetPawnProperties(Params);
+    }
+    else if (CommandType == TEXT("create_user_defined_struct"))
+    {
+        return HandleCreateUserDefinedStruct(Params);
+    }
+    else if (CommandType == TEXT("add_struct_variable"))
+    {
+        return HandleAddStructVariable(Params);
     }
     else if (CommandType == TEXT("get_data_table_row"))
     {
@@ -1281,3 +1292,228 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleSetDataTableRow(const
     ResponseObj->SetObjectField(TEXT("row_data"), UpdatedRowJsonObject);
     return ResponseObj;
 } 
+// ---------------------------------------------------------------------------
+// User Defined Struct commands (added 2026-12-06)
+// ---------------------------------------------------------------------------
+
+namespace
+{
+    // Adds one field to a UserDefinedStruct and renames it to the requested name.
+    // FStructureEditorUtils::AddVariable always appends an auto-named member, so the
+    // rename step is what actually gives the field the name the caller asked for.
+    bool AddFieldToUserStruct(UUserDefinedStruct* Struct, const TSharedPtr<FJsonObject>& FieldObj, FString& OutError)
+    {
+        FString FieldName;
+        FString FieldType;
+        if (!FieldObj->TryGetStringField(TEXT("name"), FieldName) || !FieldObj->TryGetStringField(TEXT("type"), FieldType))
+        {
+            OutError = TEXT("Each field needs 'name' and 'type'");
+            return false;
+        }
+
+        FString ContainerType;
+        FieldObj->TryGetStringField(TEXT("container_type"), ContainerType);
+        FString MapValueType;
+        FieldObj->TryGetStringField(TEXT("map_value_type"), MapValueType);
+
+        FEdGraphPinType PinType;
+        if (!FUnrealMCPCommonUtils::ParsePinType(FieldType, ContainerType, MapValueType, PinType, OutError))
+        {
+            OutError = FString::Printf(TEXT("Field '%s': %s"), *FieldName, *OutError);
+            return false;
+        }
+
+        const int32 CountBefore = FStructureEditorUtils::GetVarDesc(Struct).Num();
+        if (!FStructureEditorUtils::AddVariable(Struct, PinType))
+        {
+            OutError = FString::Printf(TEXT("Failed to add field: %s"), *FieldName);
+            return false;
+        }
+
+        const TArray<FStructVariableDescription>& Descs = FStructureEditorUtils::GetVarDesc(Struct);
+        if (Descs.Num() != CountBefore + 1)
+        {
+            OutError = FString::Printf(TEXT("Field '%s' was not appended as expected"), *FieldName);
+            return false;
+        }
+
+        const FGuid NewGuid = Descs.Last().VarGuid;
+        if (!FStructureEditorUtils::RenameVariable(Struct, NewGuid, FieldName))
+        {
+            OutError = FString::Printf(TEXT("Field added but could not be renamed to: %s"), *FieldName);
+            return false;
+        }
+
+        FString DefaultValue;
+        if (FieldObj->TryGetStringField(TEXT("default_value"), DefaultValue) && !DefaultValue.IsEmpty())
+        {
+            FStructureEditorUtils::ChangeVariableDefaultValue(Struct, NewGuid, DefaultValue);
+        }
+
+        return true;
+    }
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleCreateUserDefinedStruct(const TSharedPtr<FJsonObject>& Params)
+{
+    FString StructName;
+    if (!Params->TryGetStringField(TEXT("name"), StructName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'name' parameter"));
+    }
+
+    FString FolderPath;
+    if (!Params->TryGetStringField(TEXT("path"), FolderPath))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'path' parameter (content folder, e.g. /Game/Dev/Data)"));
+    }
+    if (!FolderPath.StartsWith(TEXT("/")))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("'path' must be a content path starting with / (e.g. /Game/Dev/Data)"));
+    }
+    FolderPath.RemoveFromEnd(TEXT("/"));
+
+    const FString FullAssetPath = FString::Printf(TEXT("%s/%s"), *FolderPath, *StructName);
+    if (UEditorAssetLibrary::DoesAssetExist(FullAssetPath))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Asset already exists: %s"), *FullAssetPath));
+    }
+
+    UStructureFactory* Factory = NewObject<UStructureFactory>();
+    UPackage* Package = CreatePackage(*FullAssetPath);
+    if (!Package)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Failed to create package: %s"), *FullAssetPath));
+    }
+
+    UUserDefinedStruct* NewStruct = Cast<UUserDefinedStruct>(
+        Factory->FactoryCreateNew(UUserDefinedStruct::StaticClass(), Package, *StructName, RF_Standalone | RF_Public, nullptr, GWarn));
+    if (!NewStruct)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to create struct asset"));
+    }
+
+    // The factory seeds the struct with one placeholder member. Remember it so it can
+    // be removed once the caller's own fields are in (a struct may not be left empty,
+    // so the removal has to happen after, not before).
+    TArray<FGuid> PlaceholderGuids;
+    for (const FStructVariableDescription& Desc : FStructureEditorUtils::GetVarDesc(NewStruct))
+    {
+        PlaceholderGuids.Add(Desc.VarGuid);
+    }
+
+    TArray<FString> AddedFields;
+    const TArray<TSharedPtr<FJsonValue>>* FieldsArray = nullptr;
+    if (Params->TryGetArrayField(TEXT("fields"), FieldsArray) && FieldsArray)
+    {
+        for (const TSharedPtr<FJsonValue>& Value : *FieldsArray)
+        {
+            const TSharedPtr<FJsonObject>* FieldObj = nullptr;
+            if (!Value.IsValid() || !Value->TryGetObject(FieldObj) || !FieldObj)
+            {
+                return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Each entry of 'fields' must be an object with 'name' and 'type'"));
+            }
+
+            FString FieldError;
+            if (!AddFieldToUserStruct(NewStruct, *FieldObj, FieldError))
+            {
+                return FUnrealMCPCommonUtils::CreateErrorResponse(FieldError);
+            }
+
+            FString FieldName;
+            (*FieldObj)->TryGetStringField(TEXT("name"), FieldName);
+            AddedFields.Add(FieldName);
+        }
+    }
+
+    if (AddedFields.Num() > 0)
+    {
+        for (const FGuid& PlaceholderGuid : PlaceholderGuids)
+        {
+            FStructureEditorUtils::RemoveVariable(NewStruct, PlaceholderGuid);
+        }
+    }
+
+    FAssetRegistryModule::AssetCreated(NewStruct);
+    Package->MarkPackageDirty();
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetStringField(TEXT("name"), StructName);
+    ResultObj->SetStringField(TEXT("path"), FullAssetPath);
+
+    TArray<TSharedPtr<FJsonValue>> FieldsJson;
+    for (const FStructVariableDescription& Desc : FStructureEditorUtils::GetVarDesc(NewStruct))
+    {
+        FieldsJson.Add(MakeShared<FJsonValueString>(Desc.FriendlyName));
+    }
+    ResultObj->SetArrayField(TEXT("fields"), FieldsJson);
+    ResultObj->SetNumberField(TEXT("field_count"), FieldsJson.Num());
+    return ResultObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleAddStructVariable(const TSharedPtr<FJsonObject>& Params)
+{
+    FString StructPath;
+    if (!Params->TryGetStringField(TEXT("struct_path"), StructPath))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'struct_path' parameter"));
+    }
+
+    UObject* Found = FUnrealMCPCommonUtils::FindAssetByNameOrPath(StructPath, UUserDefinedStruct::StaticClass());
+    UUserDefinedStruct* Struct = Cast<UUserDefinedStruct>(Found);
+    if (!Struct)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(
+            FString::Printf(TEXT("User Defined Struct not found: %s"), *StructPath));
+    }
+
+    TSharedPtr<FJsonObject> FieldObj = MakeShared<FJsonObject>();
+    FString FieldName;
+    if (!Params->TryGetStringField(TEXT("field_name"), FieldName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'field_name' parameter"));
+    }
+    FString FieldType;
+    if (!Params->TryGetStringField(TEXT("field_type"), FieldType))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'field_type' parameter"));
+    }
+    FieldObj->SetStringField(TEXT("name"), FieldName);
+    FieldObj->SetStringField(TEXT("type"), FieldType);
+
+    FString ContainerType;
+    if (Params->TryGetStringField(TEXT("container_type"), ContainerType))
+    {
+        FieldObj->SetStringField(TEXT("container_type"), ContainerType);
+    }
+    FString MapValueType;
+    if (Params->TryGetStringField(TEXT("map_value_type"), MapValueType))
+    {
+        FieldObj->SetStringField(TEXT("map_value_type"), MapValueType);
+    }
+    FString DefaultValue;
+    if (Params->TryGetStringField(TEXT("default_value"), DefaultValue))
+    {
+        FieldObj->SetStringField(TEXT("default_value"), DefaultValue);
+    }
+
+    FString FieldError;
+    if (!AddFieldToUserStruct(Struct, FieldObj, FieldError))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FieldError);
+    }
+
+    Struct->MarkPackageDirty();
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetStringField(TEXT("struct_path"), Struct->GetPathName());
+    ResultObj->SetStringField(TEXT("field_name"), FieldName);
+
+    TArray<TSharedPtr<FJsonValue>> FieldsJson;
+    for (const FStructVariableDescription& Desc : FStructureEditorUtils::GetVarDesc(Struct))
+    {
+        FieldsJson.Add(MakeShared<FJsonValueString>(Desc.FriendlyName));
+    }
+    ResultObj->SetArrayField(TEXT("fields"), FieldsJson);
+    return ResultObj;
+}

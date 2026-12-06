@@ -13,6 +13,9 @@
 #include "K2Node_Self.h"
 #include "K2Node_IfThenElse.h"
 #include "K2Node_ExecutionSequence.h"
+#include "K2Node_Variable.h"
+#include "K2Node_FunctionEntry.h"
+#include "K2Node_FunctionResult.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "GameFramework/InputSettings.h"
@@ -44,6 +47,14 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleCommand(const FSt
     else if (CommandType == TEXT("add_blueprint_function_node"))
     {
         return HandleAddBlueprintFunctionCall(Params);
+    }
+    else if (CommandType == TEXT("delete_blueprint_variable"))
+    {
+        return HandleDeleteBlueprintVariable(Params);
+    }
+    else if (CommandType == TEXT("create_blueprint_function"))
+    {
+        return HandleCreateBlueprintFunction(Params);
     }
     else if (CommandType == TEXT("add_blueprint_variable"))
     {
@@ -762,34 +773,20 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleAddBlueprintVaria
         return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
     }
 
-    // Create variable based on type
+    // Resolve the pin type (supports primitives, built-in structs, asset-backed
+    // Struct:/Enum:/Object:/Class:/SoftObject:/SoftClass:/Interface: forms, and
+    // Array/Set/Map containers). See FUnrealMCPCommonUtils::ParsePinType.
+    FString ContainerType;
+    Params->TryGetStringField(TEXT("container_type"), ContainerType);
+
+    FString MapValueType;
+    Params->TryGetStringField(TEXT("map_value_type"), MapValueType);
+
     FEdGraphPinType PinType;
-    
-    // Set up pin type based on variable_type string
-    if (VariableType == TEXT("Boolean"))
+    FString PinTypeError;
+    if (!FUnrealMCPCommonUtils::ParsePinType(VariableType, ContainerType, MapValueType, PinType, PinTypeError))
     {
-        PinType.PinCategory = UEdGraphSchema_K2::PC_Boolean;
-    }
-    else if (VariableType == TEXT("Integer") || VariableType == TEXT("Int"))
-    {
-        PinType.PinCategory = UEdGraphSchema_K2::PC_Int;
-    }
-    else if (VariableType == TEXT("Float"))
-    {
-        PinType.PinCategory = UEdGraphSchema_K2::PC_Float;
-    }
-    else if (VariableType == TEXT("String"))
-    {
-        PinType.PinCategory = UEdGraphSchema_K2::PC_String;
-    }
-    else if (VariableType == TEXT("Vector"))
-    {
-        PinType.PinCategory = UEdGraphSchema_K2::PC_Struct;
-        PinType.PinSubCategoryObject = TBaseStructure<FVector>::Get();
-    }
-    else
-    {
-        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Unsupported variable type: %s"), *VariableType));
+        return FUnrealMCPCommonUtils::CreateErrorResponse(PinTypeError);
     }
 
     // Create the variable
@@ -815,12 +812,28 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleAddBlueprintVaria
         }
     }
 
+    // Optional literal default value (same string form the editor stores).
+    FString DefaultValue;
+    if (NewVar && Params->TryGetStringField(TEXT("default_value"), DefaultValue))
+    {
+        NewVar->DefaultValue = DefaultValue;
+    }
+
     // Mark the blueprint as modified
     FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("variable_name"), VariableName);
     ResultObj->SetStringField(TEXT("variable_type"), VariableType);
+    ResultObj->SetStringField(TEXT("pin_category"), PinType.PinCategory.ToString());
+    ResultObj->SetStringField(TEXT("pin_sub_category"), PinType.PinSubCategory.ToString());
+    ResultObj->SetStringField(TEXT("pin_sub_category_object"),
+        PinType.PinSubCategoryObject.IsValid() ? PinType.PinSubCategoryObject->GetName() : TEXT(""));
+    ResultObj->SetStringField(TEXT("container"),
+        PinType.ContainerType == EPinContainerType::Array ? TEXT("Array") :
+        PinType.ContainerType == EPinContainerType::Set   ? TEXT("Set")   :
+        PinType.ContainerType == EPinContainerType::Map   ? TEXT("Map")   : TEXT("None"));
+    ResultObj->SetBoolField(TEXT("created"), NewVar != nullptr);
     return ResultObj;
 }
 
@@ -1559,5 +1572,253 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleSetBlueprintNodeP
     ResultObj->SetStringField(TEXT("node_id"), Node->NodeGuid.ToString());
     ResultObj->SetNumberField(TEXT("pos_x"), Node->NodePosX);
     ResultObj->SetNumberField(TEXT("pos_y"), Node->NodePosY);
+    return ResultObj;
+}
+// ---------------------------------------------------------------------------
+// delete_blueprint_variable / create_blueprint_function (added 2026-12-06)
+// ---------------------------------------------------------------------------
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleDeleteBlueprintVariable(const TSharedPtr<FJsonObject>& Params)
+{
+    FString BlueprintName;
+    if (!Params->TryGetStringField(TEXT("blueprint_name"), BlueprintName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'blueprint_name' parameter"));
+    }
+
+    FString VariableName;
+    if (!Params->TryGetStringField(TEXT("variable_name"), VariableName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'variable_name' parameter"));
+    }
+
+    UBlueprint* Blueprint = FUnrealMCPCommonUtils::FindBlueprint(BlueprintName);
+    if (!Blueprint)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
+    }
+
+    const FName VarName(*VariableName);
+    if (FBlueprintEditorUtils::FindNewVariableIndex(Blueprint, VarName) == INDEX_NONE)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(
+            FString::Printf(TEXT("Variable not found on %s: %s"), *BlueprintName, *VariableName));
+    }
+
+    // Count the Get/Set nodes that reference this variable. Removing the variable
+    // leaves them behind as error nodes, exactly as deleting it in the editor does,
+    // so report the number back instead of silently orphaning them.
+    int32 ReferencingNodeCount = 0;
+    TArray<UEdGraph*> AllGraphs;
+    Blueprint->GetAllGraphs(AllGraphs);
+    for (UEdGraph* Graph : AllGraphs)
+    {
+        if (!Graph)
+        {
+            continue;
+        }
+        for (UEdGraphNode* Node : Graph->Nodes)
+        {
+            if (UK2Node_Variable* VarNode = Cast<UK2Node_Variable>(Node))
+            {
+                if (VarNode->VariableReference.GetMemberName() == VarName)
+                {
+                    ++ReferencingNodeCount;
+                }
+            }
+        }
+    }
+
+    FBlueprintEditorUtils::RemoveMemberVariable(Blueprint, VarName);
+    FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetStringField(TEXT("blueprint_name"), BlueprintName);
+    ResultObj->SetStringField(TEXT("variable_name"), VariableName);
+    ResultObj->SetNumberField(TEXT("orphaned_node_count"), ReferencingNodeCount);
+    ResultObj->SetBoolField(TEXT("deleted"), true);
+    return ResultObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleCreateBlueprintFunction(const TSharedPtr<FJsonObject>& Params)
+{
+    FString BlueprintName;
+    if (!Params->TryGetStringField(TEXT("blueprint_name"), BlueprintName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'blueprint_name' parameter"));
+    }
+
+    FString FunctionName;
+    if (!Params->TryGetStringField(TEXT("function_name"), FunctionName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'function_name' parameter"));
+    }
+
+    UBlueprint* Blueprint = FUnrealMCPCommonUtils::FindBlueprint(BlueprintName);
+    if (!Blueprint)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
+    }
+
+    const FName GraphName(*FunctionName);
+    for (UEdGraph* Existing : Blueprint->FunctionGraphs)
+    {
+        if (Existing && Existing->GetFName() == GraphName)
+        {
+            return FUnrealMCPCommonUtils::CreateErrorResponse(
+                FString::Printf(TEXT("Function already exists on %s: %s"), *BlueprintName, *FunctionName));
+        }
+    }
+
+    UEdGraph* NewGraph = FBlueprintEditorUtils::CreateNewGraph(
+        Blueprint, GraphName, UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+    if (!NewGraph)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to create function graph"));
+    }
+
+    FBlueprintEditorUtils::AddFunctionGraph<UClass>(Blueprint, NewGraph, /*bIsUserCreated=*/ true, (UClass*)nullptr);
+
+    TArray<UK2Node_FunctionEntry*> EntryNodes;
+    NewGraph->GetNodesOfClass(EntryNodes);
+    if (EntryNodes.Num() == 0)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Function graph has no entry node"));
+    }
+    UK2Node_FunctionEntry* EntryNode = EntryNodes[0];
+
+    TArray<FString> AddedInputs;
+    TArray<FString> AddedOutputs;
+
+    // Inputs become output pins on the entry node.
+    const TArray<TSharedPtr<FJsonValue>>* InputsArray = nullptr;
+    if (Params->TryGetArrayField(TEXT("inputs"), InputsArray) && InputsArray)
+    {
+        for (const TSharedPtr<FJsonValue>& Value : *InputsArray)
+        {
+            const TSharedPtr<FJsonObject>* ParamObj = nullptr;
+            if (!Value.IsValid() || !Value->TryGetObject(ParamObj) || !ParamObj)
+            {
+                return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Each entry of 'inputs' must be an object with 'name' and 'type'"));
+            }
+
+            FString ParamName;
+            FString ParamType;
+            if (!(*ParamObj)->TryGetStringField(TEXT("name"), ParamName) || !(*ParamObj)->TryGetStringField(TEXT("type"), ParamType))
+            {
+                return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Each entry of 'inputs' needs 'name' and 'type'"));
+            }
+
+            FString ContainerType;
+            (*ParamObj)->TryGetStringField(TEXT("container_type"), ContainerType);
+            FString MapValueType;
+            (*ParamObj)->TryGetStringField(TEXT("map_value_type"), MapValueType);
+
+            FEdGraphPinType PinType;
+            FString PinTypeError;
+            if (!FUnrealMCPCommonUtils::ParsePinType(ParamType, ContainerType, MapValueType, PinType, PinTypeError))
+            {
+                return FUnrealMCPCommonUtils::CreateErrorResponse(
+                    FString::Printf(TEXT("Input '%s': %s"), *ParamName, *PinTypeError));
+            }
+
+            if (!EntryNode->CreateUserDefinedPin(FName(*ParamName), PinType, EGPD_Output))
+            {
+                return FUnrealMCPCommonUtils::CreateErrorResponse(
+                    FString::Printf(TEXT("Failed to add input pin: %s"), *ParamName));
+            }
+            AddedInputs.Add(ParamName);
+        }
+    }
+
+    // Outputs need a result node; they become input pins on it.
+    const TArray<TSharedPtr<FJsonValue>>* OutputsArray = nullptr;
+    if (Params->TryGetArrayField(TEXT("outputs"), OutputsArray) && OutputsArray && OutputsArray->Num() > 0)
+    {
+        UK2Node_FunctionResult* ResultNode = nullptr;
+        TArray<UK2Node_FunctionResult*> ResultNodes;
+        NewGraph->GetNodesOfClass(ResultNodes);
+        if (ResultNodes.Num() > 0)
+        {
+            ResultNode = ResultNodes[0];
+        }
+        else
+        {
+            ResultNode = NewObject<UK2Node_FunctionResult>(NewGraph);
+            ResultNode->FunctionReference = EntryNode->FunctionReference;
+            ResultNode->NodePosX = EntryNode->NodePosX + 400;
+            ResultNode->NodePosY = EntryNode->NodePosY;
+            NewGraph->AddNode(ResultNode, true);
+            ResultNode->CreateNewGuid();
+            ResultNode->PostPlacedNewNode();
+            ResultNode->AllocateDefaultPins();
+        }
+
+        for (const TSharedPtr<FJsonValue>& Value : *OutputsArray)
+        {
+            const TSharedPtr<FJsonObject>* ParamObj = nullptr;
+            if (!Value.IsValid() || !Value->TryGetObject(ParamObj) || !ParamObj)
+            {
+                return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Each entry of 'outputs' must be an object with 'name' and 'type'"));
+            }
+
+            FString ParamName;
+            FString ParamType;
+            if (!(*ParamObj)->TryGetStringField(TEXT("name"), ParamName) || !(*ParamObj)->TryGetStringField(TEXT("type"), ParamType))
+            {
+                return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Each entry of 'outputs' needs 'name' and 'type'"));
+            }
+
+            FString ContainerType;
+            (*ParamObj)->TryGetStringField(TEXT("container_type"), ContainerType);
+            FString MapValueType;
+            (*ParamObj)->TryGetStringField(TEXT("map_value_type"), MapValueType);
+
+            FEdGraphPinType PinType;
+            FString PinTypeError;
+            if (!FUnrealMCPCommonUtils::ParsePinType(ParamType, ContainerType, MapValueType, PinType, PinTypeError))
+            {
+                return FUnrealMCPCommonUtils::CreateErrorResponse(
+                    FString::Printf(TEXT("Output '%s': %s"), *ParamName, *PinTypeError));
+            }
+
+            if (!ResultNode->CreateUserDefinedPin(FName(*ParamName), PinType, EGPD_Input))
+            {
+                return FUnrealMCPCommonUtils::CreateErrorResponse(
+                    FString::Printf(TEXT("Failed to add output pin: %s"), *ParamName));
+            }
+            AddedOutputs.Add(ParamName);
+        }
+
+        // Wire entry -> result so the new function is valid as soon as it exists.
+        UEdGraphPin* EntryThen = EntryNode->FindPin(UEdGraphSchema_K2::PN_Then, EGPD_Output);
+        UEdGraphPin* ResultExec = ResultNode->FindPin(UEdGraphSchema_K2::PN_Execute, EGPD_Input);
+        if (EntryThen && ResultExec && EntryThen->LinkedTo.Num() == 0)
+        {
+            EntryThen->MakeLinkTo(ResultExec);
+        }
+    }
+
+    FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetStringField(TEXT("blueprint_name"), BlueprintName);
+    ResultObj->SetStringField(TEXT("function_name"), FunctionName);
+    ResultObj->SetStringField(TEXT("graph_name"), NewGraph->GetName());
+
+    TArray<TSharedPtr<FJsonValue>> InputsJson;
+    for (const FString& Name : AddedInputs)
+    {
+        InputsJson.Add(MakeShared<FJsonValueString>(Name));
+    }
+    ResultObj->SetArrayField(TEXT("inputs"), InputsJson);
+
+    TArray<TSharedPtr<FJsonValue>> OutputsJson;
+    for (const FString& Name : AddedOutputs)
+    {
+        OutputsJson.Add(MakeShared<FJsonValueString>(Name));
+    }
+    ResultObj->SetArrayField(TEXT("outputs"), OutputsJson);
+
     return ResultObj;
 }

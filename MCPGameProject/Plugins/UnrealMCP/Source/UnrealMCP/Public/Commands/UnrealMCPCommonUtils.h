@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Json.h"
+#include "EdGraph/EdGraphPin.h"
 
 // Forward declarations
 class AActor;
@@ -69,6 +70,21 @@ public:
                                 UEdGraphNode* TargetNode, const FString& TargetPinName);
     static UEdGraphPin* FindPin(UEdGraphNode* Node, const FString& PinName, EEdGraphPinDirection Direction = EGPD_MAX);
     static UK2Node_Event* FindExistingEventNode(UEdGraph* Graph, const FString& EventName);
+
+    // Pin-type utilities
+    // Resolves a human-readable type string into an FEdGraphPinType.
+    // Base types: Boolean/Bool, Byte, Integer/Int, Integer64/Int64, Float/Double/Real,
+    //             String, Name, Text, Vector, Vector2D, Rotator, Transform, LinearColor, Color.
+    // Asset-backed types, by full object path or by bare asset name:
+    //             Struct:S_Foo | Struct:/Game/Path/S_Foo
+    //             Enum:E_Foo   | Object:/Script/Engine.StaticMesh | Object:BP_Foo
+    //             Class:...    | SoftObject:...  | SoftClass:...   | Interface:...
+    // ContainerType: "" / "None" (single), "Array", "Set", "Map".
+    // MapValueType is only read when ContainerType is "Map".
+    static bool ParsePinType(const FString& TypeString, const FString& ContainerType,
+                             const FString& MapValueType, FEdGraphPinType& OutPinType, FString& OutError);
+    // Finds an asset by full object path or by bare asset name (asset registry lookup).
+    static UObject* FindAssetByNameOrPath(const FString& NameOrPath, UClass* ExpectedClass);
 
     // Property utilities
     static bool SetObjectProperty(UObject* Object, const FString& PropertyName, 

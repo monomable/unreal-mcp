@@ -504,4 +504,127 @@ def register_blueprint_tools(mcp: FastMCP):
             logger.error(error_msg)
             return {"success": False, "message": error_msg}
 
-    logger.info("Blueprint tools registered successfully") 
+    @mcp.tool()
+    def create_user_defined_struct(
+        ctx: Context,
+        name: str,
+        path: str,
+        fields: List[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """
+        Create a User Defined Struct asset with the given fields.
+
+        Args:
+            name: Struct asset name (e.g. "S_PlayerSaveData")
+            path: Content folder it goes in (e.g. "/Game/Dev/Data")
+            fields: Ordered list of {"name": str, "type": str,
+                    "container_type": str (optional), "map_value_type": str (optional),
+                    "default_value": str (optional)}
+
+        Type strings accept:
+                Primitives: Boolean, Byte, Integer, Integer64, Float, String, Name, Text.
+                Built-in structs: Vector, Vector2D, Rotator, Transform, LinearColor, Color.
+                Asset-backed, by full path or bare asset name:
+                    "Struct:S_PlayerSaveData" / "Struct:/Game/Dev/Data/S_PlayerSaveData"
+                    "Enum:E_FlightPhase"
+                    "Object:/Script/Engine.StaticMesh" / "Object:BP_MalePlayer"
+                    "Class:...", "SoftObject:...", "SoftClass:...", "Interface:..."
+                Shorthand "Name[]" equals type "Name" with container_type "Array".
+
+        Note: Unreal appends a GUID to each field's internal property name. The
+        friendly names passed here are what show in the editor and in Break/Make
+        nodes; get_data_table_row returns the internal names.
+
+        Returns:
+            Response with the asset path and the resulting field list
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "name": name,
+                "path": path,
+                "fields": fields or []
+            }
+
+            logger.info(f"Creating user defined struct '{name}' in {path}")
+            response = unreal.send_command("create_user_defined_struct", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            return response
+
+        except Exception as e:
+            error_msg = f"Error creating user defined struct: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
+    @mcp.tool()
+    def add_struct_variable(
+        ctx: Context,
+        struct_path: str,
+        field_name: str,
+        field_type: str,
+        container_type: str = None,
+        map_value_type: str = None,
+        default_value: str = None
+    ) -> Dict[str, Any]:
+        """
+        Append one field to an existing User Defined Struct.
+
+        Adding a field is safe for existing data; renaming, reordering or retyping
+        existing fields is not, and this tool deliberately cannot do those.
+
+        Args:
+            struct_path: Full path or bare asset name of the struct
+            field_name: Name of the new field
+            field_type: Same type strings as create_user_defined_struct
+            container_type: None/"Array"/"Set"/"Map"
+            map_value_type: Value type when container_type is "Map"
+            default_value: Literal default value
+
+        Returns:
+            Response with the struct's full field list after the addition
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "struct_path": struct_path,
+                "field_name": field_name,
+                "field_type": field_type
+            }
+            if container_type is not None:
+                params["container_type"] = container_type
+            if map_value_type is not None:
+                params["map_value_type"] = map_value_type
+            if default_value is not None:
+                params["default_value"] = default_value
+
+            logger.info(f"Adding field '{field_name}' to struct {struct_path}")
+            response = unreal.send_command("add_struct_variable", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            return response
+
+        except Exception as e:
+            error_msg = f"Error adding struct variable: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
+    logger.info("Blueprint tools registered successfully")

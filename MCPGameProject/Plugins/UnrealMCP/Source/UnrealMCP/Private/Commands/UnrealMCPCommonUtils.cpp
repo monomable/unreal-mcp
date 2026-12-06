@@ -993,3 +993,286 @@ bool FUnrealMCPCommonUtils::SetObjectProperty(UObject* Object, const FString& Pr
                                     *Property->GetClass()->GetName(), *PropertyName);
     return false;
 }
+// ---------------------------------------------------------------------------
+// Pin-type utilities (added 2026-12-06)
+// ---------------------------------------------------------------------------
+
+UObject* FUnrealMCPCommonUtils::FindAssetByNameOrPath(const FString& NameOrPath, UClass* ExpectedClass)
+{
+    if (NameOrPath.IsEmpty())
+    {
+        return nullptr;
+    }
+
+    // 1) Treat it as a full object path first (works for /Script/... and /Game/...).
+    if (NameOrPath.Contains(TEXT("/")) || NameOrPath.Contains(TEXT(".")))
+    {
+        if (UObject* Direct = StaticLoadObject(ExpectedClass ? ExpectedClass : UObject::StaticClass(), nullptr, *NameOrPath))
+        {
+            return Direct;
+        }
+
+        // "/Game/Path/Foo" -> "/Game/Path/Foo.Foo"
+        if (!NameOrPath.Contains(TEXT(".")))
+        {
+            FString AssetName;
+            NameOrPath.Split(TEXT("/"), nullptr, &AssetName, ESearchCase::IgnoreCase, ESearchDir::FromEnd);
+            if (!AssetName.IsEmpty())
+            {
+                const FString FullPath = FString::Printf(TEXT("%s.%s"), *NameOrPath, *AssetName);
+                if (UObject* Loaded = StaticLoadObject(ExpectedClass ? ExpectedClass : UObject::StaticClass(), nullptr, *FullPath))
+                {
+                    return Loaded;
+                }
+            }
+        }
+    }
+
+    // 2) Fall back to an asset-registry search by bare asset name.
+    FAssetRegistryModule& AssetRegistryModule = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
+    TArray<FAssetData> AssetDataList;
+    AssetRegistryModule.Get().GetAllAssets(AssetDataList);
+
+    for (const FAssetData& AssetData : AssetDataList)
+    {
+        if (AssetData.AssetName.ToString() == NameOrPath)
+        {
+            UObject* Asset = AssetData.GetAsset();
+            if (Asset && (!ExpectedClass || Asset->IsA(ExpectedClass)))
+            {
+                return Asset;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
+namespace
+{
+    // Resolves everything except the container (array/set/map) wrapper.
+    bool ResolveBasePinType(const FString& RawType, FEdGraphPinType& OutPinType, FString& OutError)
+    {
+        OutPinType = FEdGraphPinType();
+
+        FString Type = RawType.TrimStartAndEnd();
+        if (Type.IsEmpty())
+        {
+            OutError = TEXT("Empty type string");
+            return false;
+        }
+
+        // Prefixed, asset-backed forms: Struct:S_Foo, Object:/Script/Engine.StaticMesh, ...
+        FString Prefix;
+        FString Payload;
+        if (Type.Split(TEXT(":"), &Prefix, &Payload))
+        {
+            Prefix = Prefix.TrimStartAndEnd();
+            Payload = Payload.TrimStartAndEnd();
+
+            if (Prefix.Equals(TEXT("Struct"), ESearchCase::IgnoreCase))
+            {
+                UObject* Found = FUnrealMCPCommonUtils::FindAssetByNameOrPath(Payload, UScriptStruct::StaticClass());
+                UScriptStruct* AsStruct = Cast<UScriptStruct>(Found);
+                if (!AsStruct)
+                {
+                    OutError = FString::Printf(TEXT("Struct not found: %s"), *Payload);
+                    return false;
+                }
+                OutPinType.PinCategory = UEdGraphSchema_K2::PC_Struct;
+                OutPinType.PinSubCategoryObject = AsStruct;
+                return true;
+            }
+
+            if (Prefix.Equals(TEXT("Enum"), ESearchCase::IgnoreCase))
+            {
+                UObject* Found = FUnrealMCPCommonUtils::FindAssetByNameOrPath(Payload, UEnum::StaticClass());
+                UEnum* AsEnum = Cast<UEnum>(Found);
+                if (!AsEnum)
+                {
+                    OutError = FString::Printf(TEXT("Enum not found: %s"), *Payload);
+                    return false;
+                }
+                OutPinType.PinCategory = UEdGraphSchema_K2::PC_Byte;
+                OutPinType.PinSubCategoryObject = AsEnum;
+                return true;
+            }
+
+            const bool bObject     = Prefix.Equals(TEXT("Object"), ESearchCase::IgnoreCase);
+            const bool bClass      = Prefix.Equals(TEXT("Class"), ESearchCase::IgnoreCase);
+            const bool bSoftObject = Prefix.Equals(TEXT("SoftObject"), ESearchCase::IgnoreCase);
+            const bool bSoftClass  = Prefix.Equals(TEXT("SoftClass"), ESearchCase::IgnoreCase);
+            const bool bInterface  = Prefix.Equals(TEXT("Interface"), ESearchCase::IgnoreCase);
+
+            if (bObject || bClass || bSoftObject || bSoftClass || bInterface)
+            {
+                // Direct class path, e.g. /Script/Engine.StaticMesh
+                UClass* ResolvedClass = LoadClass<UObject>(nullptr, *Payload);
+
+                if (!ResolvedClass)
+                {
+                    // A Blueprint asset: use its generated class.
+                    UObject* Found = FUnrealMCPCommonUtils::FindAssetByNameOrPath(Payload, nullptr);
+                    if (UBlueprint* AsBlueprint = Cast<UBlueprint>(Found))
+                    {
+                        ResolvedClass = AsBlueprint->GeneratedClass;
+                    }
+                    else if (UClass* AsClass = Cast<UClass>(Found))
+                    {
+                        ResolvedClass = AsClass;
+                    }
+                }
+
+                if (!ResolvedClass)
+                {
+                    OutError = FString::Printf(TEXT("Class not found: %s"), *Payload);
+                    return false;
+                }
+
+                if (bObject)          { OutPinType.PinCategory = UEdGraphSchema_K2::PC_Object; }
+                else if (bClass)      { OutPinType.PinCategory = UEdGraphSchema_K2::PC_Class; }
+                else if (bSoftObject) { OutPinType.PinCategory = UEdGraphSchema_K2::PC_SoftObject; }
+                else if (bSoftClass)  { OutPinType.PinCategory = UEdGraphSchema_K2::PC_SoftClass; }
+                else                  { OutPinType.PinCategory = UEdGraphSchema_K2::PC_Interface; }
+
+                OutPinType.PinSubCategoryObject = ResolvedClass;
+                return true;
+            }
+
+            OutError = FString::Printf(TEXT("Unknown type prefix: %s"), *Prefix);
+            return false;
+        }
+
+        // Plain primitive / built-in struct names.
+        if (Type.Equals(TEXT("Boolean"), ESearchCase::IgnoreCase) || Type.Equals(TEXT("Bool"), ESearchCase::IgnoreCase))
+        {
+            OutPinType.PinCategory = UEdGraphSchema_K2::PC_Boolean;
+            return true;
+        }
+        if (Type.Equals(TEXT("Byte"), ESearchCase::IgnoreCase))
+        {
+            OutPinType.PinCategory = UEdGraphSchema_K2::PC_Byte;
+            return true;
+        }
+        if (Type.Equals(TEXT("Integer"), ESearchCase::IgnoreCase) || Type.Equals(TEXT("Int"), ESearchCase::IgnoreCase))
+        {
+            OutPinType.PinCategory = UEdGraphSchema_K2::PC_Int;
+            return true;
+        }
+        if (Type.Equals(TEXT("Integer64"), ESearchCase::IgnoreCase) || Type.Equals(TEXT("Int64"), ESearchCase::IgnoreCase))
+        {
+            OutPinType.PinCategory = UEdGraphSchema_K2::PC_Int64;
+            return true;
+        }
+        // UE5: Blueprint "Float" is a real number. PC_Float alone is legacy and silently
+        // degrades - that is what made every Float request come out as an Integer.
+        if (Type.Equals(TEXT("Float"), ESearchCase::IgnoreCase) || Type.Equals(TEXT("Double"), ESearchCase::IgnoreCase) || Type.Equals(TEXT("Real"), ESearchCase::IgnoreCase))
+        {
+            OutPinType.PinCategory = UEdGraphSchema_K2::PC_Real;
+            OutPinType.PinSubCategory = UEdGraphSchema_K2::PC_Double;
+            return true;
+        }
+        if (Type.Equals(TEXT("String"), ESearchCase::IgnoreCase))
+        {
+            OutPinType.PinCategory = UEdGraphSchema_K2::PC_String;
+            return true;
+        }
+        if (Type.Equals(TEXT("Name"), ESearchCase::IgnoreCase))
+        {
+            OutPinType.PinCategory = UEdGraphSchema_K2::PC_Name;
+            return true;
+        }
+        if (Type.Equals(TEXT("Text"), ESearchCase::IgnoreCase))
+        {
+            OutPinType.PinCategory = UEdGraphSchema_K2::PC_Text;
+            return true;
+        }
+
+        struct FBuiltinStructEntry
+        {
+            const TCHAR* Name;
+            UScriptStruct* Struct;
+        };
+        const FBuiltinStructEntry Builtins[] = {
+            { TEXT("Vector"),      TBaseStructure<FVector>::Get() },
+            { TEXT("Vector2D"),    TBaseStructure<FVector2D>::Get() },
+            { TEXT("Rotator"),     TBaseStructure<FRotator>::Get() },
+            { TEXT("Transform"),   TBaseStructure<FTransform>::Get() },
+            { TEXT("LinearColor"), TBaseStructure<FLinearColor>::Get() },
+            { TEXT("Color"),       TBaseStructure<FColor>::Get() },
+        };
+        for (const FBuiltinStructEntry& Builtin : Builtins)
+        {
+            if (Type.Equals(Builtin.Name, ESearchCase::IgnoreCase))
+            {
+                OutPinType.PinCategory = UEdGraphSchema_K2::PC_Struct;
+                OutPinType.PinSubCategoryObject = Builtin.Struct;
+                return true;
+            }
+        }
+
+        // Last resort: an unprefixed name that happens to be a struct asset.
+        if (UObject* Found = FUnrealMCPCommonUtils::FindAssetByNameOrPath(Type, UScriptStruct::StaticClass()))
+        {
+            OutPinType.PinCategory = UEdGraphSchema_K2::PC_Struct;
+            OutPinType.PinSubCategoryObject = Cast<UScriptStruct>(Found);
+            return true;
+        }
+
+        OutError = FString::Printf(TEXT("Unsupported type: %s"), *RawType);
+        return false;
+    }
+}
+
+bool FUnrealMCPCommonUtils::ParsePinType(const FString& TypeString, const FString& ContainerType,
+                                         const FString& MapValueType, FEdGraphPinType& OutPinType, FString& OutError)
+{
+    FString BaseType = TypeString.TrimStartAndEnd();
+    FString Container = ContainerType.TrimStartAndEnd();
+
+    // Convenience: "Name[]" means an array of Name.
+    if (BaseType.EndsWith(TEXT("[]")))
+    {
+        BaseType = BaseType.LeftChop(2).TrimStartAndEnd();
+        if (Container.IsEmpty() || Container.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+        {
+            Container = TEXT("Array");
+        }
+    }
+
+    if (!ResolveBasePinType(BaseType, OutPinType, OutError))
+    {
+        return false;
+    }
+
+    if (Container.IsEmpty() || Container.Equals(TEXT("None"), ESearchCase::IgnoreCase) || Container.Equals(TEXT("Single"), ESearchCase::IgnoreCase))
+    {
+        OutPinType.ContainerType = EPinContainerType::None;
+        return true;
+    }
+    if (Container.Equals(TEXT("Array"), ESearchCase::IgnoreCase))
+    {
+        OutPinType.ContainerType = EPinContainerType::Array;
+        return true;
+    }
+    if (Container.Equals(TEXT("Set"), ESearchCase::IgnoreCase))
+    {
+        OutPinType.ContainerType = EPinContainerType::Set;
+        return true;
+    }
+    if (Container.Equals(TEXT("Map"), ESearchCase::IgnoreCase))
+    {
+        FEdGraphPinType ValuePinType;
+        if (!ResolveBasePinType(MapValueType, ValuePinType, OutError))
+        {
+            OutError = FString::Printf(TEXT("Map value type invalid: %s"), *OutError);
+            return false;
+        }
+        OutPinType.ContainerType = EPinContainerType::Map;
+        OutPinType.PinValueType = FEdGraphTerminalType::FromPinType(ValuePinType);
+        return true;
+    }
+
+    OutError = FString::Printf(TEXT("Unknown container type: %s"), *ContainerType);
+    return false;
+}
