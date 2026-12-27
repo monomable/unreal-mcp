@@ -1287,4 +1287,71 @@ def register_blueprint_node_tools(mcp: FastMCP):
             logger.error(error_msg)
             return {"success": False, "message": error_msg}
 
+    @mcp.tool()
+    def add_blueprint_enhanced_input_action_node(
+        ctx: Context,
+        blueprint_name: str,
+        action_name: str,
+        node_position: list = None,
+        graph_name: str = None
+    ) -> Dict[str, Any]:
+        """
+        Add an Enhanced Input action event node to a Blueprint's graph.
+
+        This is the node you get by dropping an Input Action asset into a graph:
+        it fires Triggered/Started/Completed for that action. Use it, not
+        add_blueprint_input_action_node, in any project on Enhanced Input --
+        that older tool makes a legacy UK2Node_InputAction, which never fires
+        when the project drives input through Input Mapping Contexts.
+
+        The node type belongs to the EnhancedInput plugin, which the MCP plugin
+        does not link against -- it is resolved at runtime instead, so UnrealMCP
+        still builds and loads with EnhancedInput switched off. Only this one
+        command stops working there, and it says so.
+
+        Args:
+            blueprint_name: Name of the target Blueprint
+            action_name: The Input Action asset -- a bare name ("IA_Jump") or a
+                         content path ("/Game/Input/IA_Jump"). If it is not found,
+                         the error lists the Input Actions the project does have.
+            node_position: Optional [X, Y] position in the graph
+            graph_name: Optional graph to target; defaults to EventGraph
+
+        Returns:
+            Response with node_id, action_name, action_path, already_existed and
+            the node's pin names (Triggered, Started, Ongoing, Canceled,
+            Completed, ActionValue, ElapsedSeconds, TriggeredSeconds, InputAction).
+            A node for the same action already in the graph is returned rather
+            than duplicated, since a duplicate would fail to compile.
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "blueprint_name": blueprint_name,
+                "action_name": action_name,
+                "graph_name": graph_name
+            }
+            if node_position is not None:
+                params["node_position"] = node_position
+
+            logger.info(f"Adding Enhanced Input node for '{action_name}' in '{blueprint_name}'")
+            response = unreal.send_command("add_blueprint_enhanced_input_action_node", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            return response
+
+        except Exception as e:
+            error_msg = f"Error adding enhanced input action node: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
     logger.info("Blueprint node tools registered successfully")

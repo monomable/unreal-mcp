@@ -2,7 +2,7 @@
 
 **이 파일은 손으로 고치지 마세요.** `python Python/scripts/gen_tool_docs.py`로 다시 만듭니다.
 
-생성일 2026-12-27 · 등록된 도구 **54개** · 플러그인이 받는 커맨드 **60개**
+생성일 2026-12-27 · 등록된 도구 **55개** · 플러그인이 받는 커맨드 **61개**
 
 Docs/Tools/ 아래의 나머지 md 문서는 포크 시점(2026-07)에 멈춰 있습니다. 실제로 부를 수 있는 것이 무엇인지는 이 파일이 기준입니다.
 
@@ -46,13 +46,14 @@ Docs/Tools/ 아래의 나머지 md 문서는 포크 시점(2026-07)에 멈춰 �
 | `set_material_expression_property` | `material_path, node_name, property_name, value` | Set a property on a previously created node. |
 | `set_material_property` | `material_path, property_name, value` | Set a property on the Material asset itself (not a graph node). |
 
-## node_tools.py (22개)
+## node_tools.py (23개)
 
 | 도구 | 인자 | 설명 |
 |---|---|---|
 | `add_blueprint_branch_node` | `blueprint_name, node_position, graph_name` | Add a Branch (if/then/else) node to a Blueprint's graph. |
 | `add_blueprint_cast_node` | `blueprint_name, target_class, node_position, graph_name, is_pure` | Add a "Cast To <Class>" node to a Blueprint's graph. |
 | `add_blueprint_custom_event_node` | `blueprint_name, event_name, inputs, node_position, graph_name` | Add a Custom Event node to a Blueprint's graph. |
+| `add_blueprint_enhanced_input_action_node` | `blueprint_name, action_name, node_position, graph_name` | Add an Enhanced Input action event node to a Blueprint's graph. |
 | `add_blueprint_event_dispatcher_binding` | `blueprint_name, dispatcher_name, component_name, owner_blueprint, event_name, node_position, graph_name` | Subscribe to an event dispatcher - the equivalent of the editor's "Assign". |
 | `add_blueprint_event_node` | `blueprint_name, event_name, node_position` | Add an event node to a Blueprint's event graph. |
 | `add_blueprint_function_node` | `blueprint_name, target, function_name, params, node_position, graph_name` | Add a function call node to a Blueprint's graph. |

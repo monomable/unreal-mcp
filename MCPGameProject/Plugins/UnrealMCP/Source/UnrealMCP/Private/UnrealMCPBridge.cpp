@@ -280,7 +280,8 @@ FString UUnrealMCPBridge::ExecuteCommand(const FString& CommandType, const TShar
                      CommandType == TEXT("add_blueprint_sequence_node") ||
                      CommandType == TEXT("set_blueprint_node_position") ||
                      CommandType == TEXT("add_blueprint_custom_event_node") ||
-                     CommandType == TEXT("add_blueprint_event_dispatcher_binding"))
+                     CommandType == TEXT("add_blueprint_event_dispatcher_binding") ||
+                     CommandType == TEXT("add_blueprint_enhanced_input_action_node"))
             {
                 ResultJson = BlueprintNodeCommands->HandleCommand(CommandType, Params);
             }

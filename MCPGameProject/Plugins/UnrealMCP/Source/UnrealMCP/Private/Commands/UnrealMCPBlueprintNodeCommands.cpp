@@ -22,6 +22,9 @@
 #include "K2Node_CustomEvent.h"
 #include "K2Node_BaseMCDelegate.h"
 #include "K2Node_AddDelegate.h"
+#include "AssetRegistry/AssetRegistryModule.h"
+#include "AssetRegistry/IAssetRegistry.h"
+#include "UObject/UnrealType.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "GameFramework/InputSettings.h"
@@ -121,6 +124,10 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleCommand(const FSt
     else if (CommandType == TEXT("add_blueprint_custom_event_node"))
     {
         return HandleAddBlueprintCustomEventNode(Params);
+    }
+    else if (CommandType == TEXT("add_blueprint_enhanced_input_action_node"))
+    {
+        return HandleAddBlueprintEnhancedInputActionNode(Params);
     }
     else if (CommandType == TEXT("add_blueprint_event_dispatcher_binding"))
     {
@@ -2391,5 +2398,209 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleAddBlueprintEvent
     ResultObj->SetArrayField(TEXT("event_output_pins"), EventPins);
     ResultObj->SetStringField(TEXT("note"),
         TEXT("The Add Delegate node still needs its 'execute' pin driven (usually from BeginPlay). Use connect_blueprint_nodes."));
+    return ResultObj;
+}
+
+namespace
+{
+    // The Enhanced Input node type lives in the EnhancedInput plugin, not in the engine.
+    // Linking against it would make this whole plugin fail to build or load wherever
+    // EnhancedInput is switched off, so everything below goes through reflection and
+    // this command simply reports itself unavailable instead.
+    static const TCHAR* EnhancedInputNodeClassPath = TEXT("/Script/InputBlueprintNodes.K2Node_EnhancedInputAction");
+    static const TCHAR* InputActionClassPath = TEXT("/Script/EnhancedInput.InputAction");
+
+    static UClass* FindEnhancedInputNodeClass()
+    {
+        return FindObject<UClass>(nullptr, EnhancedInputNodeClassPath);
+    }
+
+    static UClass* FindInputActionClass()
+    {
+        return FindObject<UClass>(nullptr, InputActionClassPath);
+    }
+
+    /** Resolve an Input Action asset from a content path or a bare asset name. */
+    static UObject* ResolveInputActionAsset(const FString& ActionName, UClass* InputActionClass, TArray<FString>& OutAvailable)
+    {
+        if (ActionName.Contains(TEXT("/")))
+        {
+            // Accept both "/Game/Dir/IA_Foo" and the full "/Game/Dir/IA_Foo.IA_Foo".
+            TArray<FString> Candidates;
+            Candidates.Add(ActionName);
+            int32 SlashIndex = INDEX_NONE;
+            if (!ActionName.Contains(TEXT(".")) && ActionName.FindLastChar(TEXT('/'), SlashIndex))
+            {
+                Candidates.Add(ActionName + TEXT(".") + ActionName.Mid(SlashIndex + 1));
+            }
+
+            for (const FString& Candidate : Candidates)
+            {
+                if (UObject* Loaded = LoadObject<UObject>(nullptr, *Candidate))
+                {
+                    if (Loaded->IsA(InputActionClass))
+                    {
+                        return Loaded;
+                    }
+                }
+            }
+        }
+
+        FAssetRegistryModule& AssetRegistryModule =
+            FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
+
+        TArray<FAssetData> Assets;
+        AssetRegistryModule.Get().GetAssetsByClass(InputActionClass->GetClassPathName(), Assets);
+
+        const FString BareName = FPaths::GetBaseFilename(ActionName);
+        UObject* Match = nullptr;
+        for (const FAssetData& Asset : Assets)
+        {
+            OutAvailable.Add(Asset.AssetName.ToString());
+            if (!Match && Asset.AssetName.ToString().Equals(BareName, ESearchCase::IgnoreCase))
+            {
+                Match = Asset.GetAsset();
+            }
+        }
+        return Match;
+    }
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleAddBlueprintEnhancedInputActionNode(const TSharedPtr<FJsonObject>& Params)
+{
+    FString BlueprintName;
+    if (!Params->TryGetStringField(TEXT("blueprint_name"), BlueprintName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'blueprint_name' parameter"));
+    }
+
+    FString ActionName;
+    if (!Params->TryGetStringField(TEXT("action_name"), ActionName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'action_name' parameter"));
+    }
+
+    UClass* NodeClass = FindEnhancedInputNodeClass();
+    UClass* InputActionClass = FindInputActionClass();
+    if (!NodeClass || !InputActionClass)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT(
+            "The EnhancedInput plugin is not loaded in this project, so Enhanced Input nodes "
+            "cannot be created. Enable it in Edit > Plugins, or use add_blueprint_input_action_node "
+            "if the project is on the legacy input system."));
+    }
+
+    FObjectPropertyBase* ActionProperty = FindFProperty<FObjectPropertyBase>(NodeClass, TEXT("InputAction"));
+    if (!ActionProperty)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT(
+            "K2Node_EnhancedInputAction has no 'InputAction' property in this engine version."));
+    }
+
+    UBlueprint* Blueprint = FUnrealMCPCommonUtils::FindBlueprint(BlueprintName);
+    if (!Blueprint)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(
+            FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
+    }
+
+    FString GraphName;
+    UEdGraph* Graph = nullptr;
+    if (Params->TryGetStringField(TEXT("graph_name"), GraphName) && !GraphName.IsEmpty())
+    {
+        Graph = FUnrealMCPCommonUtils::FindGraph(Blueprint, GraphName);
+        if (!Graph)
+        {
+            return FUnrealMCPCommonUtils::CreateErrorResponse(
+                FString::Printf(TEXT("Graph not found: %s"), *GraphName));
+        }
+    }
+    else
+    {
+        Graph = FUnrealMCPCommonUtils::FindOrCreateEventGraph(Blueprint);
+    }
+
+    if (!Graph)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to get event graph"));
+    }
+
+    TArray<FString> Available;
+    UObject* InputAction = ResolveInputActionAsset(ActionName, InputActionClass, Available);
+    if (!InputAction)
+    {
+        Available.Sort();
+        const int32 ShowCount = FMath::Min(Available.Num(), 40);
+        FString Listed;
+        for (int32 Index = 0; Index < ShowCount; ++Index)
+        {
+            Listed += (Index > 0 ? TEXT(", ") : TEXT("")) + Available[Index];
+        }
+        if (Available.Num() > ShowCount)
+        {
+            Listed += FString::Printf(TEXT(", ... (%d more)"), Available.Num() - ShowCount);
+        }
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(
+            TEXT("Input Action not found: %s. Available Input Actions: %s"), *ActionName, *Listed));
+    }
+
+    auto BuildPinArray = [](UEdGraphNode* Node)
+    {
+        TArray<TSharedPtr<FJsonValue>> PinNames;
+        for (UEdGraphPin* Pin : Node->Pins)
+        {
+            PinNames.Add(MakeShared<FJsonValueString>(Pin->PinName.ToString()));
+        }
+        return PinNames;
+    };
+
+    // A second event node for the same action would fail to compile, so hand back
+    // the one already in the graph.
+    for (UEdGraphNode* Node : Graph->Nodes)
+    {
+        if (Node && Node->IsA(NodeClass) &&
+            ActionProperty->GetObjectPropertyValue_InContainer(Node) == InputAction)
+        {
+            TSharedPtr<FJsonObject> ExistingObj = MakeShared<FJsonObject>();
+            ExistingObj->SetStringField(TEXT("node_id"), Node->NodeGuid.ToString());
+            ExistingObj->SetStringField(TEXT("action_name"), InputAction->GetName());
+            ExistingObj->SetBoolField(TEXT("already_existed"), true);
+            ExistingObj->SetArrayField(TEXT("pins"), BuildPinArray(Node));
+            return ExistingObj;
+        }
+    }
+
+    FVector2D NodePosition(0.0f, 0.0f);
+    if (Params->HasField(TEXT("node_position")))
+    {
+        NodePosition = FUnrealMCPCommonUtils::GetVector2DFromJson(Params, TEXT("node_position"));
+    }
+
+    UEdGraphNode* NewNode = NewObject<UEdGraphNode>(Graph, NodeClass);
+    if (!NewNode)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to create Enhanced Input node"));
+    }
+
+    ActionProperty->SetObjectPropertyValue_InContainer(NewNode, InputAction);
+    NewNode->NodePosX = NodePosition.X;
+    NewNode->NodePosY = NodePosition.Y;
+
+    Graph->AddNode(NewNode, false, false);
+    NewNode->CreateNewGuid();
+    NewNode->PostPlacedNewNode();
+    NewNode->AllocateDefaultPins();
+
+    FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetStringField(TEXT("node_id"), NewNode->NodeGuid.ToString());
+    ResultObj->SetStringField(TEXT("action_name"), InputAction->GetName());
+    ResultObj->SetStringField(TEXT("action_path"), InputAction->GetPathName());
+    ResultObj->SetBoolField(TEXT("already_existed"), false);
+    ResultObj->SetArrayField(TEXT("pins"), BuildPinArray(NewNode));
+    ResultObj->SetStringField(TEXT("note"),
+        TEXT("Drive 'Triggered' into your handler's exec pin, and wire the 'InputAction' output "
+             "pin if the handler takes the action as an argument."));
     return ResultObj;
 }
