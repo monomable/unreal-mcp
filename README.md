@@ -1,6 +1,10 @@
 <div align="center">
 
 # Model Context Protocol for Unreal Engine
+
+> ⚠️ **이 문서는 포크 시점(2026-07)에 멈춰 있습니다.** 그 뒤로 도구가 20개 넘게 늘었고, 여기 적힌 이름 중 일부는 더 이상 부를 수 없습니다.
+> 실제로 호출할 수 있는 도구 목록은 [TOOL_REFERENCE.md](Docs/Tools/TOOL_REFERENCE.md)를 보세요 (소스에서 자동 생성).
+> 이 포크를 고칠 때의 절차(사본 3곳·빌드·재시작)는 [Docs/DEVELOPMENT.md](Docs/DEVELOPMENT.md)에 있습니다.
 <span style="color: #555555">unreal-mcp</span>
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
