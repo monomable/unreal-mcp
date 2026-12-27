@@ -75,10 +75,16 @@ python Python/scripts/gen_tool_docs.py
 1. `UnrealMCP.uplugin` 의 `Version`(정수)과 `VersionName`(문자열) — **라이브와 미러 양쪽**
 2. 주석 태그 `v<버전>-ue<엔진버전>` (예: `v1.4.0-ue5.5.4`)
 
+3. GitHub 릴리즈
+
 ```bash
 git tag -a v1.4.0-ue5.5.4 -m "v1.4.0"
 git push monomable main --follow-tags
+gh release create v1.4.0-ue5.5.4 --repo monomable/unreal-mcp \
+    --title "v1.4.0" --notes-file <메모파일>
 ```
+
+⚠️ **태그를 올려도 GitHub 릴리즈는 생기지 않습니다.** 릴리즈 목록에 안 보이면 이 단계를 빠뜨린 것입니다. 본문은 앞 릴리즈처럼 `## Added` / `## Changed` / `## Fixed` 로 쓰고 끝에 올린 플러그인 버전을 적습니다.
 
 ⚠️ **미러 동기화가 버전을 되돌린 적이 있습니다.** 라이브 쪽 `.uplugin` 은 올린 적이 없어서, 라이브를 미러로 복사하면 `VersionName` 이 옛 값으로 덮입니다. 실제로 `1.3` 이 `1.0` 으로 돌아갔고 두 릴리즈 동안 모르고 있었습니다. **버전은 양쪽 파일에 같이 적으세요.** 소스뿐 아니라 `.uplugin` 도 `diff` 로 확인하는 편이 좋습니다.
 
