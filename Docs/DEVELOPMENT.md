@@ -68,6 +68,20 @@ python Python/scripts/gen_tool_docs.py
 
 도구를 더하거나 지웠으면 이걸 돌리고 함께 커밋하세요.
 
+## 릴리즈
+
+버전은 두 군데에 있고 **둘 다** 올려야 합니다.
+
+1. `UnrealMCP.uplugin` 의 `Version`(정수)과 `VersionName`(문자열) — **라이브와 미러 양쪽**
+2. 주석 태그 `v<버전>-ue<엔진버전>` (예: `v1.4.0-ue5.5.4`)
+
+```bash
+git tag -a v1.4.0-ue5.5.4 -m "v1.4.0"
+git push monomable main --follow-tags
+```
+
+⚠️ **미러 동기화가 버전을 되돌린 적이 있습니다.** 라이브 쪽 `.uplugin` 은 올린 적이 없어서, 라이브를 미러로 복사하면 `VersionName` 이 옛 값으로 덮입니다. 실제로 `1.3` 이 `1.0` 으로 돌아갔고 두 릴리즈 동안 모르고 있었습니다. **버전은 양쪽 파일에 같이 적으세요.** 소스뿐 아니라 `.uplugin` 도 `diff` 로 확인하는 편이 좋습니다.
+
 ## 푸시
 
 `main`이 **포크 원본(`origin`)을 추적**합니다. 그냥 `git push`를 치면 원본으로 갑니다.
