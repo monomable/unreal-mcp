@@ -278,7 +278,9 @@ FString UUnrealMCPBridge::ExecuteCommand(const FString& CommandType, const TShar
                      CommandType == TEXT("delete_blueprint_node") ||
                      CommandType == TEXT("add_blueprint_branch_node") ||
                      CommandType == TEXT("add_blueprint_sequence_node") ||
-                     CommandType == TEXT("set_blueprint_node_position"))
+                     CommandType == TEXT("set_blueprint_node_position") ||
+                     CommandType == TEXT("add_blueprint_custom_event_node") ||
+                     CommandType == TEXT("add_blueprint_event_dispatcher_binding"))
             {
                 ResultJson = BlueprintNodeCommands->HandleCommand(CommandType, Params);
             }

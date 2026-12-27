@@ -19,6 +19,9 @@
 #include "K2Node_MakeStruct.h"
 #include "K2Node_BreakStruct.h"
 #include "K2Node_DynamicCast.h"
+#include "K2Node_CustomEvent.h"
+#include "K2Node_BaseMCDelegate.h"
+#include "K2Node_AddDelegate.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "GameFramework/InputSettings.h"
@@ -114,6 +117,14 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleCommand(const FSt
     else if (CommandType == TEXT("set_blueprint_node_position"))
     {
         return HandleSetBlueprintNodePosition(Params);
+    }
+    else if (CommandType == TEXT("add_blueprint_custom_event_node"))
+    {
+        return HandleAddBlueprintCustomEventNode(Params);
+    }
+    else if (CommandType == TEXT("add_blueprint_event_dispatcher_binding"))
+    {
+        return HandleAddBlueprintEventDispatcherBinding(Params);
     }
 
     return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Unknown blueprint node command: %s"), *CommandType));
@@ -2068,5 +2079,317 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleAddBlueprintCastN
         }
     }
     ResultObj->SetArrayField(TEXT("pins"), PinsJson);
+    return ResultObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleAddBlueprintCustomEventNode(const TSharedPtr<FJsonObject>& Params)
+{
+    FString BlueprintName;
+    if (!Params->TryGetStringField(TEXT("blueprint_name"), BlueprintName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'blueprint_name' parameter"));
+    }
+
+    FString EventName;
+    if (!Params->TryGetStringField(TEXT("event_name"), EventName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'event_name' parameter"));
+    }
+
+    FString GraphName;
+    Params->TryGetStringField(TEXT("graph_name"), GraphName);
+
+    FVector2D NodePosition(0.0f, 0.0f);
+    if (Params->HasField(TEXT("node_position")))
+    {
+        NodePosition = FUnrealMCPCommonUtils::GetVector2DFromJson(Params, TEXT("node_position"));
+    }
+
+    UBlueprint* Blueprint = FUnrealMCPCommonUtils::FindBlueprint(BlueprintName);
+    if (!Blueprint)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
+    }
+
+    UEdGraph* TargetGraph = FUnrealMCPCommonUtils::FindGraph(Blueprint, GraphName);
+    if (!TargetGraph)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Graph not found: %s"), *GraphName));
+    }
+
+    // Reuse an existing custom event with the same name instead of creating a duplicate.
+    for (UEdGraphNode* Node : TargetGraph->Nodes)
+    {
+        UK2Node_CustomEvent* Existing = Cast<UK2Node_CustomEvent>(Node);
+        if (Existing && Existing->CustomFunctionName == FName(*EventName))
+        {
+            TSharedPtr<FJsonObject> ExistingObj = MakeShared<FJsonObject>();
+            ExistingObj->SetStringField(TEXT("node_id"), Existing->NodeGuid.ToString());
+            ExistingObj->SetStringField(TEXT("event_name"), EventName);
+            ExistingObj->SetBoolField(TEXT("already_existed"), true);
+            return ExistingObj;
+        }
+    }
+
+    UK2Node_CustomEvent* EventNode = NewObject<UK2Node_CustomEvent>(TargetGraph);
+    if (!EventNode)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to create custom event node"));
+    }
+    EventNode->CustomFunctionName = FName(*EventName);
+    EventNode->SetFlags(RF_Transactional);
+    EventNode->NodePosX = NodePosition.X;
+    EventNode->NodePosY = NodePosition.Y;
+    TargetGraph->AddNode(EventNode, true, false);
+    EventNode->CreateNewGuid();
+    EventNode->PostPlacedNewNode();
+    EventNode->AllocateDefaultPins();
+
+    // Optional input parameters. On an event node these show up as OUTPUT pins.
+    TArray<FString> AddedPins;
+    const TArray<TSharedPtr<FJsonValue>>* InputsArray = nullptr;
+    if (Params->TryGetArrayField(TEXT("inputs"), InputsArray) && InputsArray)
+    {
+        for (const TSharedPtr<FJsonValue>& Value : *InputsArray)
+        {
+            const TSharedPtr<FJsonObject>* PinObj = nullptr;
+            if (!Value->TryGetObject(PinObj) || !PinObj)
+            {
+                continue;
+            }
+
+            FString PinName, PinTypeString, ContainerType, MapValueType;
+            (*PinObj)->TryGetStringField(TEXT("name"), PinName);
+            (*PinObj)->TryGetStringField(TEXT("type"), PinTypeString);
+            (*PinObj)->TryGetStringField(TEXT("container_type"), ContainerType);
+            (*PinObj)->TryGetStringField(TEXT("map_value_type"), MapValueType);
+
+            if (PinName.IsEmpty() || PinTypeString.IsEmpty())
+            {
+                return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Each entry of 'inputs' needs both 'name' and 'type'"));
+            }
+
+            FEdGraphPinType ResolvedType;
+            FString ParseError;
+            if (!FUnrealMCPCommonUtils::ParsePinType(PinTypeString, ContainerType, MapValueType, ResolvedType, ParseError))
+            {
+                return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Input '%s': %s"), *PinName, *ParseError));
+            }
+
+            if (EventNode->CreateUserDefinedPin(FName(*PinName), ResolvedType, EGPD_Output))
+            {
+                AddedPins.Add(PinName);
+            }
+        }
+        EventNode->ReconstructNode();
+    }
+
+    FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetStringField(TEXT("node_id"), EventNode->NodeGuid.ToString());
+    ResultObj->SetStringField(TEXT("event_name"), EventName);
+    ResultObj->SetBoolField(TEXT("already_existed"), false);
+    TArray<TSharedPtr<FJsonValue>> PinArray;
+    for (const FString& PinName : AddedPins)
+    {
+        PinArray.Add(MakeShared<FJsonValueString>(PinName));
+    }
+    ResultObj->SetArrayField(TEXT("input_pins"), PinArray);
+    return ResultObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleAddBlueprintEventDispatcherBinding(const TSharedPtr<FJsonObject>& Params)
+{
+    FString BlueprintName;
+    if (!Params->TryGetStringField(TEXT("blueprint_name"), BlueprintName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'blueprint_name' parameter"));
+    }
+
+    FString DispatcherName;
+    if (!Params->TryGetStringField(TEXT("dispatcher_name"), DispatcherName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'dispatcher_name' parameter"));
+    }
+
+    FString OwnerBlueprintName, ComponentName, EventName, GraphName;
+    Params->TryGetStringField(TEXT("owner_blueprint"), OwnerBlueprintName);
+    Params->TryGetStringField(TEXT("component_name"), ComponentName);
+    Params->TryGetStringField(TEXT("event_name"), EventName);
+    Params->TryGetStringField(TEXT("graph_name"), GraphName);
+
+    FVector2D NodePosition(0.0f, 0.0f);
+    if (Params->HasField(TEXT("node_position")))
+    {
+        NodePosition = FUnrealMCPCommonUtils::GetVector2DFromJson(Params, TEXT("node_position"));
+    }
+
+    UBlueprint* Blueprint = FUnrealMCPCommonUtils::FindBlueprint(BlueprintName);
+    if (!Blueprint)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
+    }
+
+    UEdGraph* TargetGraph = FUnrealMCPCommonUtils::FindGraph(Blueprint, GraphName);
+    if (!TargetGraph)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Graph not found: %s"), *GraphName));
+    }
+
+    UClass* SelfClass = Blueprint->SkeletonGeneratedClass ? Blueprint->SkeletonGeneratedClass : Blueprint->GeneratedClass;
+
+    // Work out which class declares the dispatcher.
+    UClass* OwnerClass = nullptr;
+    if (!OwnerBlueprintName.IsEmpty())
+    {
+        UBlueprint* OwnerBlueprint = FUnrealMCPCommonUtils::FindBlueprint(OwnerBlueprintName);
+        if (!OwnerBlueprint || !OwnerBlueprint->GeneratedClass)
+        {
+            return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Owner blueprint not found: %s"), *OwnerBlueprintName));
+        }
+        OwnerClass = OwnerBlueprint->GeneratedClass;
+    }
+    else if (!ComponentName.IsEmpty())
+    {
+        FObjectProperty* ComponentProperty = FindFProperty<FObjectProperty>(SelfClass, *ComponentName);
+        if (!ComponentProperty || !ComponentProperty->PropertyClass)
+        {
+            return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Component not found on %s: %s"), *BlueprintName, *ComponentName));
+        }
+        OwnerClass = ComponentProperty->PropertyClass;
+    }
+    else
+    {
+        OwnerClass = SelfClass;
+    }
+
+    if (!OwnerClass)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Could not resolve the class that declares the dispatcher"));
+    }
+
+    FMulticastDelegateProperty* DelegateProperty = FindFProperty<FMulticastDelegateProperty>(OwnerClass, *DispatcherName);
+    if (!DelegateProperty)
+    {
+        TArray<FString> Available;
+        for (TFieldIterator<FMulticastDelegateProperty> It(OwnerClass); It; ++It)
+        {
+            Available.Add(It->GetName());
+        }
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(
+            TEXT("Event dispatcher '%s' not found on %s. Available dispatchers: %s"),
+            *DispatcherName, *OwnerClass->GetName(),
+            Available.Num() > 0 ? *FString::Join(Available, TEXT(", ")) : TEXT("(none)")));
+    }
+
+    UFunction* SignatureFunction = DelegateProperty->SignatureFunction;
+    if (!SignatureFunction)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Dispatcher '%s' has no signature function"), *DispatcherName));
+    }
+
+    if (EventName.IsEmpty())
+    {
+        EventName = FString::Printf(TEXT("Handle%s"), *DispatcherName);
+    }
+
+    // Reuse an existing custom event of that name, so calling this twice is harmless.
+    UK2Node_CustomEvent* EventNode = nullptr;
+    for (UEdGraphNode* Node : TargetGraph->Nodes)
+    {
+        UK2Node_CustomEvent* Existing = Cast<UK2Node_CustomEvent>(Node);
+        if (Existing && Existing->CustomFunctionName == FName(*EventName))
+        {
+            EventNode = Existing;
+            break;
+        }
+    }
+
+    const bool bReusedEvent = (EventNode != nullptr);
+    if (!EventNode)
+    {
+        EventNode = UK2Node_CustomEvent::CreateFromFunction(
+            FVector2D(NodePosition.X, NodePosition.Y + 200.0f),
+            TargetGraph, EventName, SignatureFunction, false);
+    }
+    if (!EventNode)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to create the bound custom event node"));
+    }
+
+    const bool bSelfContext = (OwnerClass == Blueprint->GeneratedClass || OwnerClass == Blueprint->SkeletonGeneratedClass);
+
+    UK2Node_AddDelegate* AddDelegateNode = NewObject<UK2Node_AddDelegate>(TargetGraph);
+    if (!AddDelegateNode)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to create the Add Delegate node"));
+    }
+    AddDelegateNode->SetFlags(RF_Transactional);
+    AddDelegateNode->SetFromProperty(DelegateProperty, bSelfContext, OwnerClass);
+    AddDelegateNode->NodePosX = NodePosition.X;
+    AddDelegateNode->NodePosY = NodePosition.Y;
+    TargetGraph->AddNode(AddDelegateNode, true, false);
+    AddDelegateNode->CreateNewGuid();
+    AddDelegateNode->PostPlacedNewNode();
+    AddDelegateNode->AllocateDefaultPins();
+
+    // Wire the event's delegate output into the Add Delegate node.
+    bool bDelegateLinked = false;
+    UEdGraphPin* DelegatePin = AddDelegateNode->GetDelegatePin();
+    UEdGraphPin* EventDelegateOutput = EventNode->FindPin(UK2Node_Event::DelegateOutputName, EGPD_Output);
+    if (DelegatePin && EventDelegateOutput)
+    {
+        DelegatePin->MakeLinkTo(EventDelegateOutput);
+        bDelegateLinked = true;
+    }
+
+    // When the dispatcher lives on a component, wire a reference to it into the self pin.
+    FString ComponentNodeId;
+    bool bSelfLinked = false;
+    if (!bSelfContext && !ComponentName.IsEmpty())
+    {
+        UK2Node_VariableGet* ComponentNode = FUnrealMCPCommonUtils::CreateVariableGetNode(
+            TargetGraph, Blueprint, ComponentName,
+            FVector2D(NodePosition.X - 320.0f, NodePosition.Y + 90.0f), nullptr);
+        if (ComponentNode)
+        {
+            ComponentNodeId = ComponentNode->NodeGuid.ToString();
+            UEdGraphPin* SelfPin = AddDelegateNode->FindPin(UEdGraphSchema_K2::PN_Self, EGPD_Input);
+            UEdGraphPin* ComponentOutput = ComponentNode->FindPin(FName(*ComponentName), EGPD_Output);
+            if (SelfPin && ComponentOutput)
+            {
+                SelfPin->MakeLinkTo(ComponentOutput);
+                bSelfLinked = true;
+            }
+        }
+    }
+
+    FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetStringField(TEXT("event_node_id"), EventNode->NodeGuid.ToString());
+    ResultObj->SetStringField(TEXT("add_delegate_node_id"), AddDelegateNode->NodeGuid.ToString());
+    ResultObj->SetStringField(TEXT("event_name"), EventName);
+    ResultObj->SetStringField(TEXT("dispatcher_owner"), OwnerClass->GetName());
+    ResultObj->SetBoolField(TEXT("reused_existing_event"), bReusedEvent);
+    ResultObj->SetBoolField(TEXT("delegate_pin_linked"), bDelegateLinked);
+    ResultObj->SetBoolField(TEXT("self_pin_linked"), bSelfLinked);
+    if (!ComponentNodeId.IsEmpty())
+    {
+        ResultObj->SetStringField(TEXT("component_node_id"), ComponentNodeId);
+    }
+
+    TArray<TSharedPtr<FJsonValue>> EventPins;
+    for (UEdGraphPin* Pin : EventNode->Pins)
+    {
+        if (Pin && Pin->Direction == EGPD_Output && Pin->PinName != UK2Node_Event::DelegateOutputName)
+        {
+            EventPins.Add(MakeShared<FJsonValueString>(Pin->PinName.ToString()));
+        }
+    }
+    ResultObj->SetArrayField(TEXT("event_output_pins"), EventPins);
+    ResultObj->SetStringField(TEXT("note"),
+        TEXT("The Add Delegate node still needs its 'execute' pin driven (usually from BeginPlay). Use connect_blueprint_nodes."));
     return ResultObj;
 }

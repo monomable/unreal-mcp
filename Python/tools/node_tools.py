@@ -1143,4 +1143,148 @@ def register_blueprint_node_tools(mcp: FastMCP):
             logger.error(error_msg)
             return {"success": False, "message": error_msg}
 
+    @mcp.tool()
+    def add_blueprint_custom_event_node(
+        ctx: Context,
+        blueprint_name: str,
+        event_name: str,
+        inputs: list = None,
+        node_position: list = None,
+        graph_name: str = None
+    ) -> Dict[str, Any]:
+        """
+        Add a Custom Event node to a Blueprint's graph.
+
+        Custom events are the entry points you call from other graphs, from a timer,
+        or from a bound event dispatcher. Previously these had to be placed by hand
+        in the editor.
+
+        Args:
+            blueprint_name: Name of the target Blueprint
+            event_name: Name of the custom event (e.g. "HandleDoorOpened").
+                        If an event of that name already exists in the graph it is
+                        returned instead of creating a duplicate.
+            inputs: Optional list of parameter dicts, each {"name": ..., "type": ...}
+                    with optional "container_type" ("Array"/"Set"/"Map") and
+                    "map_value_type". Type strings are the same ones
+                    create_blueprint_function takes (Boolean, Integer, Name,
+                    "Struct:S_Foo", "Enum:E_Foo", "Object:BP_Foo", ...).
+                    On an event node these appear as OUTPUT pins.
+            node_position: Optional [X, Y] position in the graph
+            graph_name: Optional graph to target; defaults to EventGraph
+
+        Returns:
+            Response with node_id, event_name, already_existed and the input pin names.
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "blueprint_name": blueprint_name,
+                "event_name": event_name,
+                "graph_name": graph_name
+            }
+            if inputs is not None:
+                params["inputs"] = inputs
+            if node_position is not None:
+                params["node_position"] = node_position
+
+            logger.info(f"Adding custom event '{event_name}' to '{blueprint_name}'")
+            response = unreal.send_command("add_blueprint_custom_event_node", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            return response
+
+        except Exception as e:
+            error_msg = f"Error adding custom event node: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
+    @mcp.tool()
+    def add_blueprint_event_dispatcher_binding(
+        ctx: Context,
+        blueprint_name: str,
+        dispatcher_name: str,
+        component_name: str = None,
+        owner_blueprint: str = None,
+        event_name: str = None,
+        node_position: list = None,
+        graph_name: str = None
+    ) -> Dict[str, Any]:
+        """
+        Subscribe to an event dispatcher - the equivalent of the editor's "Assign".
+
+        Creates a Bind Event (Add Delegate) node plus a Custom Event whose signature
+        matches the dispatcher, wires the delegate pin between them, and - when the
+        dispatcher lives on a component - wires a reference to that component into
+        the Add Delegate node's self pin.
+
+        The Add Delegate node's exec pin is left unconnected on purpose: drive it
+        from BeginPlay (or wherever the binding should happen) with
+        connect_blueprint_nodes, using the returned add_delegate_node_id.
+
+        Args:
+            blueprint_name: Blueprint the nodes are placed in (e.g. "BP_GameMode")
+            dispatcher_name: Name of the dispatcher (e.g. "OnHealthChanged").
+                             If it is not found, the error lists the dispatchers that
+                             class does have.
+            component_name: Component on blueprint_name that owns the dispatcher
+                            (e.g. "HealthComponent"). Its class is used to look the
+                            dispatcher up, and a Get node for it is wired to self.
+            owner_blueprint: Explicit class that declares the dispatcher, when it is
+                             neither self nor a component variable.
+            event_name: Name for the bound custom event. Defaults to
+                        "Handle<dispatcher_name>". An existing event of that name is
+                        reused rather than duplicated.
+            node_position: Optional [X, Y] position for the Add Delegate node
+            graph_name: Optional graph to target; defaults to EventGraph
+
+        Returns:
+            Response with event_node_id, add_delegate_node_id, event_name,
+            dispatcher_owner, event_output_pins and whether each pin got linked.
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "blueprint_name": blueprint_name,
+                "dispatcher_name": dispatcher_name,
+                "graph_name": graph_name
+            }
+            if component_name is not None:
+                params["component_name"] = component_name
+            if owner_blueprint is not None:
+                params["owner_blueprint"] = owner_blueprint
+            if event_name is not None:
+                params["event_name"] = event_name
+            if node_position is not None:
+                params["node_position"] = node_position
+
+            logger.info(f"Binding dispatcher '{dispatcher_name}' in '{blueprint_name}'")
+            response = unreal.send_command("add_blueprint_event_dispatcher_binding", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            return response
+
+        except Exception as e:
+            error_msg = f"Error binding event dispatcher: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
     logger.info("Blueprint node tools registered successfully")
