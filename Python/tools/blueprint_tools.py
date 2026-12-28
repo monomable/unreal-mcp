@@ -505,6 +505,161 @@ def register_blueprint_tools(mcp: FastMCP):
             return {"success": False, "message": error_msg}
 
     @mcp.tool()
+    def add_data_table_row(
+        ctx: Context,
+        data_table_path: str,
+        row_name: str,
+        row_data: Dict[str, Any] = None
+    ) -> Dict[str, Any]:
+        """Create a new row in a DataTable asset.
+
+        data_table_path: content path to the DataTable (e.g. "/Game/Data/DT_Items").
+        row_name: Row Name for the new row. Fails if a row by that name already exists -
+            use set_data_table_row to change an existing row.
+        row_data: field-name -> value pairs for the new row. Optional; any field you
+            leave out keeps the struct's own default. Use the real (reflection) property
+            names as returned by get_data_table_row - for a UserDefinedStruct these
+            include the GUID suffix (e.g. "Damage_3_7A1C9B2E...": 25). Nested
+            struct/array fields are plain JSON objects/arrays of the same shape.
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "data_table_path": data_table_path,
+                "row_name": row_name
+            }
+            if row_data is not None:
+                params["row_data"] = row_data
+
+            logger.info(f"Adding DataTable row '{row_name}' to {data_table_path}: {row_data}")
+            response = unreal.send_command("add_data_table_row", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            if response.get("status") == "error":
+                error_msg = response.get("error") or response.get("message", "Unknown Unreal error")
+                logger.error(f"Error adding DataTable row: {error_msg}")
+                return {"success": False, "message": error_msg}
+
+            # The bridge wraps a handler's payload in "result" - read it from there, not
+            # from the top level, or every field comes back empty.
+            return response.get("result", response)
+
+        except Exception as e:
+            error_msg = f"Error adding DataTable row: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
+    @mcp.tool()
+    def rename_data_table_row(
+        ctx: Context,
+        data_table_path: str,
+        old_row_name: str,
+        new_row_name: str
+    ) -> Dict[str, Any]:
+        """Change a DataTable row's Row Name, keeping its field values.
+
+        data_table_path: content path to the DataTable (e.g. "/Game/Data/DT_Items").
+        old_row_name: the row's current Row Name (must exist).
+        new_row_name: the name to give it. Fails if a row by that name already exists.
+
+        The row keeps its place in the table; it does not move to the bottom. Note that
+        nothing rewrites references to the old name - Blueprints or assets that look the
+        row up by name need updating separately.
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "data_table_path": data_table_path,
+                "old_row_name": old_row_name,
+                "new_row_name": new_row_name
+            }
+
+            logger.info(f"Renaming DataTable row '{old_row_name}' to '{new_row_name}' on {data_table_path}")
+            response = unreal.send_command("rename_data_table_row", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            if response.get("status") == "error":
+                error_msg = response.get("error") or response.get("message", "Unknown Unreal error")
+                logger.error(f"Error renaming DataTable row: {error_msg}")
+                return {"success": False, "message": error_msg}
+
+            # The bridge wraps a handler's payload in "result" - read it from there, not
+            # from the top level, or every field comes back empty.
+            return response.get("result", response)
+
+        except Exception as e:
+            error_msg = f"Error renaming DataTable row: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
+    @mcp.tool()
+    def remove_data_table_row(
+        ctx: Context,
+        data_table_path: str,
+        row_name: str
+    ) -> Dict[str, Any]:
+        """Delete a row from a DataTable asset.
+
+        data_table_path: content path to the DataTable (e.g. "/Game/Data/DT_Items").
+        row_name: the row's Row Name (must exist - a missing row is an error, not a
+            silent no-op).
+
+        The deleted row's field values come back as removed_row_data, so the row can be
+        put back with add_data_table_row if this was a mistake.
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            params = {
+                "data_table_path": data_table_path,
+                "row_name": row_name
+            }
+
+            logger.info(f"Removing DataTable row '{row_name}' from {data_table_path}")
+            response = unreal.send_command("remove_data_table_row", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            if response.get("status") == "error":
+                error_msg = response.get("error") or response.get("message", "Unknown Unreal error")
+                logger.error(f"Error removing DataTable row: {error_msg}")
+                return {"success": False, "message": error_msg}
+
+            # The bridge wraps a handler's payload in "result" - read it from there, not
+            # from the top level, or every field comes back empty.
+            return response.get("result", response)
+
+        except Exception as e:
+            error_msg = f"Error removing DataTable row: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
+    @mcp.tool()
     def create_user_defined_struct(
         ctx: Context,
         name: str,

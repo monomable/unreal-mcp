@@ -84,6 +84,18 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleCommand(const FString
     {
         return HandleSetDataTableRow(Params);
     }
+    else if (CommandType == TEXT("add_data_table_row"))
+    {
+        return HandleAddDataTableRow(Params);
+    }
+    else if (CommandType == TEXT("rename_data_table_row"))
+    {
+        return HandleRenameDataTableRow(Params);
+    }
+    else if (CommandType == TEXT("remove_data_table_row"))
+    {
+        return HandleRemoveDataTableRow(Params);
+    }
 
     return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Unknown blueprint command: %s"), *CommandType));
 }
@@ -1293,6 +1305,286 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleSetDataTableRow(const
     ResponseObj->SetObjectField(TEXT("row_data"), UpdatedRowJsonObject);
     return ResponseObj;
 } 
+// ---------------------------------------------------------------------------
+// DataTable row lifecycle commands (added 2026-12-28)
+//
+// get/set above can only read or patch a row that already exists. These three
+// create, rename and delete the rows themselves, so a table can be filled in
+// from a script instead of row-by-row by hand in the editor.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+    // A row built off to the side before it is handed to UDataTable::AddRow, which
+    // copies it in. InitializeStruct gives every field the struct's own default - for a
+    // UserDefinedStruct that means the defaults set in the struct editor, not zeroed
+    // memory - so fields the caller leaves out come out right.
+    uint8* AllocScratchRow(const UScriptStruct* RowStruct)
+    {
+        uint8* ScratchRow = static_cast<uint8*>(FMemory::Malloc(RowStruct->GetStructureSize(), static_cast<uint32>(RowStruct->GetMinAlignment())));
+        RowStruct->InitializeStruct(ScratchRow);
+        return ScratchRow;
+    }
+
+    void FreeScratchRow(const UScriptStruct* RowStruct, uint8* ScratchRow)
+    {
+        RowStruct->DestroyStruct(ScratchRow);
+        FMemory::Free(ScratchRow);
+    }
+
+    // The same dirty + save flow HandleSetDataTableRow uses, so every DataTable command
+    // writes the asset back out the same way.
+    bool SaveDataTablePackage(UDataTable* DataTable)
+    {
+        UPackage* Package = DataTable->GetOutermost();
+        Package->MarkPackageDirty();
+
+        FString PackageFileName = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
+        FSavePackageArgs SaveArgs;
+        SaveArgs.TopLevelFlags = RF_Standalone;
+        SaveArgs.Error = GError;
+        return UPackage::SavePackage(Package, DataTable, *PackageFileName, SaveArgs);
+    }
+
+    // Resolves the table and its row struct together. UDataTable::AddRow asserts when the
+    // row type it is handed is not the table's own struct, and a table with no RowStruct
+    // reports FTableRowBase instead, so that case has to be refused here rather than
+    // taken down to the assert.
+    UDataTable* LoadDataTableAndRowStruct(const FString& DataTablePath, const UScriptStruct*& OutRowStruct, TSharedPtr<FJsonObject>& OutError)
+    {
+        UDataTable* DataTable = LoadDataTableFromPath(DataTablePath);
+        if (!DataTable)
+        {
+            OutError = FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("DataTable not found: %s"), *DataTablePath));
+            return nullptr;
+        }
+
+        OutRowStruct = DataTable->GetRowStruct();
+        if (!OutRowStruct)
+        {
+            OutError = FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("DataTable has no row struct set: %s"), *DataTablePath));
+            return nullptr;
+        }
+
+        return DataTable;
+    }
+
+    // Row names are trimmed before use - a stray leading or trailing space would make a
+    // key the caller cannot type again.
+    bool GetRowNameField(const TSharedPtr<FJsonObject>& Params, const TCHAR* FieldName, FString& OutRowName, TSharedPtr<FJsonObject>& OutError)
+    {
+        if (!Params->TryGetStringField(FieldName, OutRowName))
+        {
+            OutError = FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Missing '%s' parameter"), FieldName));
+            return false;
+        }
+
+        OutRowName.TrimStartAndEndInline();
+        if (OutRowName.IsEmpty())
+        {
+            OutError = FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("'%s' cannot be empty"), FieldName));
+            return false;
+        }
+
+        return true;
+    }
+
+    TSharedRef<FJsonObject> RowToJson(const UScriptStruct* RowStruct, const uint8* RowPtr)
+    {
+        TSharedRef<FJsonObject> RowJsonObject = MakeShared<FJsonObject>();
+        if (RowPtr)
+        {
+            FJsonObjectConverter::UStructToJsonObject(RowStruct, RowPtr, RowJsonObject, 0, 0);
+        }
+        return RowJsonObject;
+    }
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleAddDataTableRow(const TSharedPtr<FJsonObject>& Params)
+{
+    FString DataTablePath;
+    if (!Params->TryGetStringField(TEXT("data_table_path"), DataTablePath))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'data_table_path' parameter"));
+    }
+
+    FString RowName;
+    TSharedPtr<FJsonObject> ErrorResponse;
+    if (!GetRowNameField(Params, TEXT("row_name"), RowName, ErrorResponse))
+    {
+        return ErrorResponse;
+    }
+
+    // row_data is optional: with none, the new row is all struct defaults.
+    const TSharedPtr<FJsonObject>* RowDataObj = nullptr;
+    const bool bHasRowData = Params->TryGetObjectField(TEXT("row_data"), RowDataObj);
+
+    const UScriptStruct* RowStruct = nullptr;
+    UDataTable* DataTable = LoadDataTableAndRowStruct(DataTablePath, RowStruct, ErrorResponse);
+    if (!DataTable)
+    {
+        return ErrorResponse;
+    }
+
+    // AddRow overwrites an existing key without a word, so refuse here instead: adding a
+    // row that is already there is a mistake, not an edit. set_data_table_row is the way
+    // to change one.
+    const FName RowKey(*RowName);
+    if (DataTable->GetRowMap().Contains(RowKey))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Row already exists: %s (use set_data_table_row to change it)"), *RowName));
+    }
+
+    uint8* ScratchRow = AllocScratchRow(RowStruct);
+    if (bHasRowData && !FJsonObjectConverter::JsonObjectToUStruct(RowDataObj->ToSharedRef(), RowStruct, ScratchRow, 0, 0))
+    {
+        FreeScratchRow(RowStruct, ScratchRow);
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to apply row_data onto the new row (check field names/types match the struct)"));
+    }
+
+    DataTable->Modify();
+    DataTable->AddRow(RowKey, ScratchRow, RowStruct);
+    FreeScratchRow(RowStruct, ScratchRow);
+
+    const bool bSaved = SaveDataTablePackage(DataTable);
+
+    TSharedPtr<FJsonObject> ResponseObj = MakeShared<FJsonObject>();
+    ResponseObj->SetStringField(TEXT("data_table_path"), DataTablePath);
+    ResponseObj->SetStringField(TEXT("row_name"), RowName);
+    ResponseObj->SetStringField(TEXT("row_struct"), RowStruct->GetName());
+    ResponseObj->SetBoolField(TEXT("success"), true);
+    ResponseObj->SetBoolField(TEXT("saved"), bSaved);
+    ResponseObj->SetObjectField(TEXT("row_data"), RowToJson(RowStruct, DataTable->FindRowUnchecked(RowKey)));
+    return ResponseObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleRenameDataTableRow(const TSharedPtr<FJsonObject>& Params)
+{
+    FString DataTablePath;
+    if (!Params->TryGetStringField(TEXT("data_table_path"), DataTablePath))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'data_table_path' parameter"));
+    }
+
+    FString OldRowName;
+    TSharedPtr<FJsonObject> ErrorResponse;
+    if (!GetRowNameField(Params, TEXT("old_row_name"), OldRowName, ErrorResponse))
+    {
+        return ErrorResponse;
+    }
+
+    FString NewRowName;
+    if (!GetRowNameField(Params, TEXT("new_row_name"), NewRowName, ErrorResponse))
+    {
+        return ErrorResponse;
+    }
+
+    const UScriptStruct* RowStruct = nullptr;
+    UDataTable* DataTable = LoadDataTableAndRowStruct(DataTablePath, RowStruct, ErrorResponse);
+    if (!DataTable)
+    {
+        return ErrorResponse;
+    }
+
+    const FName OldRowKey(*OldRowName);
+    const FName NewRowKey(*NewRowName);
+
+    uint8* OldRowPtr = DataTable->FindRowUnchecked(OldRowKey);
+    if (!OldRowPtr)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Row not found: %s"), *OldRowName));
+    }
+
+    if (OldRowName.Equals(NewRowName, ESearchCase::CaseSensitive))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("new_row_name is the same as old_row_name: %s"), *NewRowName));
+    }
+
+    // FName compares without case, so a rename that only changes case ("item_01" ->
+    // "Item_01") lands on the key the row already holds. That is a real rename - the
+    // table shows the new spelling - so the clash check has to skip that case, or it
+    // would report the row as colliding with itself.
+    if (OldRowKey != NewRowKey && DataTable->GetRowMap().Contains(NewRowKey))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Row already exists: %s"), *NewRowName));
+    }
+
+    // UDataTable has no rename, so the row is copied out, the old key dropped and the
+    // copy put back under the new key. The copy has to be taken first: RemoveRow
+    // destroys and frees the row memory.
+    uint8* ScratchRow = AllocScratchRow(RowStruct);
+    RowStruct->CopyScriptStruct(ScratchRow, OldRowPtr);
+
+    DataTable->Modify();
+    // Remove before add, not after: the row map hands a freed slot back to the next
+    // insert, so the renamed row keeps the place the old one held instead of dropping to
+    // the bottom of the table.
+    DataTable->RemoveRow(OldRowKey);
+    DataTable->AddRow(NewRowKey, ScratchRow, RowStruct);
+    FreeScratchRow(RowStruct, ScratchRow);
+
+    const bool bSaved = SaveDataTablePackage(DataTable);
+
+    TSharedPtr<FJsonObject> ResponseObj = MakeShared<FJsonObject>();
+    ResponseObj->SetStringField(TEXT("data_table_path"), DataTablePath);
+    ResponseObj->SetStringField(TEXT("old_row_name"), OldRowName);
+    ResponseObj->SetStringField(TEXT("row_name"), NewRowName);
+    ResponseObj->SetStringField(TEXT("row_struct"), RowStruct->GetName());
+    ResponseObj->SetBoolField(TEXT("success"), true);
+    ResponseObj->SetBoolField(TEXT("saved"), bSaved);
+    ResponseObj->SetObjectField(TEXT("row_data"), RowToJson(RowStruct, DataTable->FindRowUnchecked(NewRowKey)));
+    return ResponseObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleRemoveDataTableRow(const TSharedPtr<FJsonObject>& Params)
+{
+    FString DataTablePath;
+    if (!Params->TryGetStringField(TEXT("data_table_path"), DataTablePath))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'data_table_path' parameter"));
+    }
+
+    FString RowName;
+    TSharedPtr<FJsonObject> ErrorResponse;
+    if (!GetRowNameField(Params, TEXT("row_name"), RowName, ErrorResponse))
+    {
+        return ErrorResponse;
+    }
+
+    const UScriptStruct* RowStruct = nullptr;
+    UDataTable* DataTable = LoadDataTableAndRowStruct(DataTablePath, RowStruct, ErrorResponse);
+    if (!DataTable)
+    {
+        return ErrorResponse;
+    }
+
+    // RemoveRow just returns when the key is not there, which would make a typo look
+    // like a successful delete.
+    const FName RowKey(*RowName);
+    uint8* RowPtr = DataTable->FindRowUnchecked(RowKey);
+    if (!RowPtr)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Row not found: %s"), *RowName));
+    }
+
+    // Read the row out before it goes, so the caller gets back what was deleted.
+    TSharedRef<FJsonObject> RemovedRowJson = RowToJson(RowStruct, RowPtr);
+
+    DataTable->Modify();
+    DataTable->RemoveRow(RowKey);
+
+    const bool bSaved = SaveDataTablePackage(DataTable);
+
+    TSharedPtr<FJsonObject> ResponseObj = MakeShared<FJsonObject>();
+    ResponseObj->SetStringField(TEXT("data_table_path"), DataTablePath);
+    ResponseObj->SetStringField(TEXT("row_name"), RowName);
+    ResponseObj->SetStringField(TEXT("row_struct"), RowStruct->GetName());
+    ResponseObj->SetBoolField(TEXT("success"), true);
+    ResponseObj->SetBoolField(TEXT("saved"), bSaved);
+    ResponseObj->SetObjectField(TEXT("removed_row_data"), RemovedRowJson);
+    return ResponseObj;
+}
+
 // ---------------------------------------------------------------------------
 // User Defined Struct commands (added 2026-12-06)
 // ---------------------------------------------------------------------------

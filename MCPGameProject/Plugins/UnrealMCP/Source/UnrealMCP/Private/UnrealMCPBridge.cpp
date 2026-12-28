@@ -253,7 +253,10 @@ FString UUnrealMCPBridge::ExecuteCommand(const FString& CommandType, const TShar
                      CommandType == TEXT("create_user_defined_struct") ||
                      CommandType == TEXT("add_struct_variable") ||
                      CommandType == TEXT("get_data_table_row") ||
-                     CommandType == TEXT("set_data_table_row"))
+                     CommandType == TEXT("set_data_table_row") ||
+                     CommandType == TEXT("add_data_table_row") ||
+                     CommandType == TEXT("rename_data_table_row") ||
+                     CommandType == TEXT("remove_data_table_row"))
             {
                 ResultJson = BlueprintCommands->HandleCommand(CommandType, Params);
             }

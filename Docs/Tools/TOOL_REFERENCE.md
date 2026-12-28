@@ -2,20 +2,23 @@
 
 **이 파일은 손으로 고치지 마세요.** `python Python/scripts/gen_tool_docs.py`로 다시 만듭니다.
 
-생성일 2026-12-28 · 등록된 도구 **56개** · 플러그인이 받는 커맨드 **62개**
+생성일 2026-12-28 · 등록된 도구 **59개** · 플러그인이 받는 커맨드 **65개**
 
 Docs/Tools/ 아래의 나머지 md 문서는 포크 시점(2026-07)에 멈춰 있습니다. 실제로 부를 수 있는 것이 무엇인지는 이 파일이 기준입니다.
 
-## blueprint_tools.py (11개)
+## blueprint_tools.py (14개)
 
 | 도구 | 인자 | 설명 |
 |---|---|---|
 | `add_component_to_blueprint` | `blueprint_name, component_type, component_name, location, rotation, scale, component_properties` | Add a component to a Blueprint. |
+| `add_data_table_row` | `data_table_path, row_name, row_data` | Create a new row in a DataTable asset. |
 | `add_struct_variable` | `struct_path, field_name, field_type, container_type, map_value_type, default_value` | Append one field to an existing User Defined Struct. |
 | `compile_blueprint` | `blueprint_name` | Compile a Blueprint. |
 | `create_blueprint` | `name, parent_class` | Create a new Blueprint class. |
 | `create_user_defined_struct` | `name, path, fields` | Create a User Defined Struct asset with the given fields. |
 | `get_data_table_row` | `data_table_path, row_name` | Read a single row's current field values from a DataTable asset. |
+| `remove_data_table_row` | `data_table_path, row_name` | Delete a row from a DataTable asset. |
+| `rename_data_table_row` | `data_table_path, old_row_name, new_row_name` | Change a DataTable row's Row Name, keeping its field values. |
 | `set_blueprint_property` | `blueprint_name, property_name, property_value` | Set a property on a Blueprint class default object. |
 | `set_component_property` | `blueprint_name, component_name, property_name, property_value` | Set a property on a component in a Blueprint. |
 | `set_data_table_row` | `data_table_path, row_name, row_data` | Patch fields on an existing DataTable row (does not create new rows). |
