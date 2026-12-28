@@ -33,6 +33,7 @@
 #include "BlueprintActionDatabase.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
+#include "JsonObjectConverter.h"
 
 // JSON Utilities
 TSharedPtr<FJsonObject> FUnrealMCPCommonUtils::CreateErrorResponse(const FString& Message)
@@ -629,33 +630,10 @@ TSharedPtr<FJsonValue> FUnrealMCPCommonUtils::ActorToJson(AActor* Actor)
     {
         return MakeShared<FJsonValueNull>();
     }
-    
-    TSharedPtr<FJsonObject> ActorObject = MakeShared<FJsonObject>();
-    ActorObject->SetStringField(TEXT("name"), Actor->GetName());
-    ActorObject->SetStringField(TEXT("class"), Actor->GetClass()->GetName());
-    
-    FVector Location = Actor->GetActorLocation();
-    TArray<TSharedPtr<FJsonValue>> LocationArray;
-    LocationArray.Add(MakeShared<FJsonValueNumber>(Location.X));
-    LocationArray.Add(MakeShared<FJsonValueNumber>(Location.Y));
-    LocationArray.Add(MakeShared<FJsonValueNumber>(Location.Z));
-    ActorObject->SetArrayField(TEXT("location"), LocationArray);
-    
-    FRotator Rotation = Actor->GetActorRotation();
-    TArray<TSharedPtr<FJsonValue>> RotationArray;
-    RotationArray.Add(MakeShared<FJsonValueNumber>(Rotation.Pitch));
-    RotationArray.Add(MakeShared<FJsonValueNumber>(Rotation.Yaw));
-    RotationArray.Add(MakeShared<FJsonValueNumber>(Rotation.Roll));
-    ActorObject->SetArrayField(TEXT("rotation"), RotationArray);
-    
-    FVector Scale = Actor->GetActorScale3D();
-    TArray<TSharedPtr<FJsonValue>> ScaleArray;
-    ScaleArray.Add(MakeShared<FJsonValueNumber>(Scale.X));
-    ScaleArray.Add(MakeShared<FJsonValueNumber>(Scale.Y));
-    ScaleArray.Add(MakeShared<FJsonValueNumber>(Scale.Z));
-    ActorObject->SetArrayField(TEXT("scale"), ScaleArray);
-    
-    return MakeShared<FJsonValueObject>(ActorObject);
+
+    // Name, class and transform only. This is what the level-wide listings use, and
+    // running them detailed would make the response unusable.
+    return MakeShared<FJsonValueObject>(ActorToJsonObject(Actor, false));
 }
 
 TSharedPtr<FJsonObject> FUnrealMCPCommonUtils::ActorToJsonObject(AActor* Actor, bool bDetailed)
@@ -689,7 +667,66 @@ TSharedPtr<FJsonObject> FUnrealMCPCommonUtils::ActorToJsonObject(AActor* Actor, 
     ScaleArray.Add(MakeShared<FJsonValueNumber>(Scale.Y));
     ScaleArray.Add(MakeShared<FJsonValueNumber>(Scale.Z));
     ActorObject->SetArrayField(TEXT("scale"), ScaleArray);
-    
+
+    // bDetailed used to be accepted and then ignored: every caller got the five fields
+    // above, so an actor's own variables - any blueprint variable, AActor::Tags -
+    // could not be read back at all, and there was no way to tell which of several
+    // identical-looking actors was the one wanted.
+    if (bDetailed)
+    {
+        TSharedPtr<FJsonObject> PropertiesObject = MakeShared<FJsonObject>();
+
+        for (TFieldIterator<FProperty> PropIt(Actor->GetClass()); PropIt; ++PropIt)
+        {
+            FProperty* Property = *PropIt;
+            if (!Property)
+            {
+                continue;
+            }
+
+            // Only what the editor or a blueprint can see. Every reflected property
+            // would run to thousands of fields on a typical actor.
+            if (!Property->HasAnyPropertyFlags(CPF_BlueprintVisible | CPF_Edit))
+            {
+                continue;
+            }
+
+            // Delegates and event dispatchers export as an empty "()" - noise.
+            if (Property->IsA<FMulticastDelegateProperty>() || Property->IsA<FDelegateProperty>())
+            {
+                continue;
+            }
+
+            const void* ValueAddr = Property->ContainerPtrToValuePtr<void>(Actor);
+
+            // Components and other instanced sub-objects carry CPF_PersistentInstance,
+            // and the converter serialises those by value: one StaticMeshComponent
+            // brings hundreds of fields and its own references with it. Report the
+            // reference instead, the way a plain UObject* property is reported.
+            if (FObjectProperty* ObjectProperty = CastField<FObjectProperty>(Property))
+            {
+                if (Property->HasAnyPropertyFlags(CPF_PersistentInstance))
+                {
+                    UObject* Referenced = ObjectProperty->GetObjectPropertyValue(ValueAddr);
+                    PropertiesObject->SetStringField(Property->GetName(),
+                        Referenced ? Referenced->GetPathName() : TEXT("None"));
+                    continue;
+                }
+            }
+
+            // The converter handles arrays, structs and enums, so TArray<FName> Tags
+            // comes back as a JSON array rather than as an opaque string.
+            TSharedPtr<FJsonValue> JsonValue = FJsonObjectConverter::UPropertyToJsonValue(Property, ValueAddr);
+            if (JsonValue.IsValid())
+            {
+                // The key is the internal name, which is what set_actor_property takes.
+                PropertiesObject->SetField(Property->GetName(), JsonValue);
+            }
+        }
+
+        ActorObject->SetObjectField(TEXT("properties"), PropertiesObject);
+    }
+
     return ActorObject;
 }
 

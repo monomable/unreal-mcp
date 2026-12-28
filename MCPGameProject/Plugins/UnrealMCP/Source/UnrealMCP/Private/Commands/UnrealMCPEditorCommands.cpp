@@ -110,10 +110,25 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleFindActorsByName(const T
     TArray<AActor*> AllActors;
     UGameplayStatics::GetAllActorsOfClass(GWorld, AActor::StaticClass(), AllActors);
     
+    // A pattern carrying * or ? is matched as a wildcard, anything else as a substring.
+    // Contains() alone meant "*BP_Door*" matched nothing and looked like "no such actor",
+    // because it searched for literal asterisks.
+    const bool bUseWildcard = Pattern.Contains(TEXT("*")) || Pattern.Contains(TEXT("?"));
+
     TArray<TSharedPtr<FJsonValue>> MatchingActors;
     for (AActor* Actor : AllActors)
     {
-        if (Actor && Actor->GetName().Contains(Pattern))
+        if (!Actor)
+        {
+            continue;
+        }
+
+        const FString ActorName = Actor->GetName();
+        const bool bMatches = bUseWildcard
+            ? ActorName.MatchesWildcard(Pattern)
+            : ActorName.Contains(Pattern);
+
+        if (bMatches)
         {
             MatchingActors.Add(FUnrealMCPCommonUtils::ActorToJson(Actor));
         }
@@ -219,8 +234,9 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleSpawnActor(const TShared
         NewActor->PostEditChange();
         NewActor->GetOutermost()->MarkPackageDirty();
 
-        // Return the created actor's details
-        return FUnrealMCPCommonUtils::ActorToJsonObject(NewActor, true);
+        // Light: this confirms what was created. Call get_actor_properties for the
+        // actor's own variables.
+        return FUnrealMCPCommonUtils::ActorToJsonObject(NewActor, false);
     }
 
     return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to create actor"));
@@ -318,8 +334,8 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleSetActorTransform(const 
     TargetActor->PostEditMove(true);
     TargetActor->GetOutermost()->MarkPackageDirty();
 
-    // Return updated actor info
-    return FUnrealMCPCommonUtils::ActorToJsonObject(TargetActor, true);
+    // Light: the caller asked about the transform, which is already in these fields.
+    return FUnrealMCPCommonUtils::ActorToJsonObject(TargetActor, false);
 }
 
 TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleGetActorProperties(const TSharedPtr<FJsonObject>& Params)
@@ -496,7 +512,8 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleSpawnBlueprintActor(cons
         NewActor->PostEditChange();
         NewActor->GetOutermost()->MarkPackageDirty();
 
-        return FUnrealMCPCommonUtils::ActorToJsonObject(NewActor, true);
+        // Light, as in spawn_actor.
+        return FUnrealMCPCommonUtils::ActorToJsonObject(NewActor, false);
     }
 
     return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to spawn blueprint actor"));

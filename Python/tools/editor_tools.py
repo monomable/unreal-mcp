@@ -52,8 +52,20 @@ def register_editor_tools(mcp: FastMCP):
             return []
 
     @mcp.tool()
-    def find_actors_by_name(ctx: Context, pattern: str) -> List[str]:
-        """Find actors by name pattern."""
+    def find_actors_by_name(ctx: Context, pattern: str) -> List[Dict[str, Any]]:
+        """Find actors in the current level whose name matches a pattern.
+
+        Args:
+            pattern: A plain substring ("Door" matches "BP_Door_C_3"), matched
+                     case-insensitively. If the pattern contains * or ?, it is
+                     matched as a wildcard against the whole name instead
+                     ("BP_*_C_?").
+
+        Returns:
+            A list of actors, each with name, class, location, rotation and scale.
+            Only these: to read an actor's own variables or Tags, pass its name to
+            get_actor_properties.
+        """
         from unreal_mcp_server import get_unreal_connection
         
         try:
@@ -68,8 +80,21 @@ def register_editor_tools(mcp: FastMCP):
             
             if not response:
                 return []
-                
-            return response.get("actors", [])
+
+            # The plugin answers {"status": ..., "result": {"actors": [...]}}, so
+            # reading "actors" off the top level returned [] for every pattern and
+            # looked exactly like "no actor matched". Same unwrapping as
+            # get_actors_in_level, including its bare-dict fallback.
+            if "result" in response and "actors" in response["result"]:
+                actors = response["result"]["actors"]
+            elif "actors" in response:
+                actors = response["actors"]
+            else:
+                logger.warning(f"Unexpected response format: {response}")
+                return []
+
+            logger.info(f"Found {len(actors)} actors matching '{pattern}'")
+            return actors
             
         except Exception as e:
             logger.error(f"Error finding actors: {e}")
@@ -197,7 +222,16 @@ def register_editor_tools(mcp: FastMCP):
     
     @mcp.tool()
     def get_actor_properties(ctx: Context, name: str) -> Dict[str, Any]:
-        """Get all properties of an actor."""
+        """Get an actor's transform and all of its editable/blueprint-visible properties.
+
+        This is the only tool that returns an actor's own variables - a blueprint
+        variable, or AActor.Tags. They arrive under "properties",
+        keyed by the same names set_actor_property takes. The level-wide listings
+        (get_actors_in_level, find_actors_by_name) stay light and do not include them.
+
+        Args:
+            name: Name of the actor, as the listings report it
+        """
         from unreal_mcp_server import get_unreal_connection
         
         try:

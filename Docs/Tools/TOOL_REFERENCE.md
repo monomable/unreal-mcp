@@ -27,8 +27,8 @@ Docs/Tools/ 아래의 나머지 md 문서는 포크 시점(2026-07)에 멈춰 �
 | 도구 | 인자 | 설명 |
 |---|---|---|
 | `delete_actor` | `name` | Delete an actor by name. |
-| `find_actors_by_name` | `pattern` | Find actors by name pattern. |
-| `get_actor_properties` | `name` | Get all properties of an actor. |
+| `find_actors_by_name` | `pattern` | Find actors in the current level whose name matches a pattern. |
+| `get_actor_properties` | `name` | Get an actor's transform and all of its editable/blueprint-visible properties. |
 | `get_actors_in_level` | — | Get a list of all actors in the current level. |
 | `set_actor_property` | `name, property_name, property_value` | Set a property on an actor. |
 | `set_actor_transform` | `name, location, rotation, scale` | Set the transform of an actor. |
