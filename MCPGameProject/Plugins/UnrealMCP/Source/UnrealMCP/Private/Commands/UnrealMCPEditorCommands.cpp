@@ -20,6 +20,7 @@
 #include "Subsystems/EditorActorSubsystem.h"
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
+#include "UObject/Package.h"
 
 FUnrealMCPEditorCommands::FUnrealMCPEditorCommands()
 {
@@ -213,6 +214,11 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleSpawnActor(const TShared
         Transform.SetScale3D(Scale);
         NewActor->SetActorTransform(Transform);
 
+        // Without this the new actor lives only in memory: the level shows no unsaved
+        // marker, and closing the editor drops it without a prompt.
+        NewActor->PostEditChange();
+        NewActor->GetOutermost()->MarkPackageDirty();
+
         // Return the created actor's details
         return FUnrealMCPCommonUtils::ActorToJsonObject(NewActor, true);
     }
@@ -237,10 +243,22 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleDeleteActor(const TShare
         {
             // Store actor info before deletion for the response
             TSharedPtr<FJsonObject> ActorInfo = FUnrealMCPCommonUtils::ActorToJsonObject(Actor);
-            
+
+            // Grab the package before Destroy(), while the actor is still valid, so the
+            // level can be marked dirty afterwards - otherwise the deletion is in-memory
+            // only and comes back the next time the level is loaded.
+            UPackage* LevelPackage = Actor->GetOutermost();
+
+            Actor->Modify();
+
             // Delete the actor
             Actor->Destroy();
-            
+
+            if (LevelPackage)
+            {
+                LevelPackage->MarkPackageDirty();
+            }
+
             TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
             ResultObj->SetObjectField(TEXT("deleted_actor"), ActorInfo);
             return ResultObj;
@@ -295,7 +313,10 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleSetActorTransform(const 
     }
 
     // Set the new transform
+    TargetActor->Modify();
     TargetActor->SetActorTransform(NewTransform);
+    TargetActor->PostEditMove(true);
+    TargetActor->GetOutermost()->MarkPackageDirty();
 
     // Return updated actor info
     return FUnrealMCPCommonUtils::ActorToJsonObject(TargetActor, true);
@@ -375,11 +396,19 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleSetActorProperty(const T
     }
     
     TSharedPtr<FJsonValue> PropertyValue = Params->Values.FindRef(TEXT("property_value"));
-    
+
+    // Modify() before the write and MarkPackageDirty() after it are what make the change
+    // survive: without them the value only ever exists in memory, and the editor closes
+    // the level with no unsaved marker and no prompt.
+    TargetActor->Modify();
+
     // Set the property using our utility function
     FString ErrorMessage;
     if (FUnrealMCPCommonUtils::SetObjectProperty(TargetActor, PropertyName, PropertyValue, ErrorMessage))
     {
+        TargetActor->PostEditChange();
+        TargetActor->GetOutermost()->MarkPackageDirty();
+
         // Property set successfully
         TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
         ResultObj->SetStringField(TEXT("actor"), ActorName);
@@ -463,6 +492,10 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleSpawnBlueprintActor(cons
     AActor* NewActor = World->SpawnActor<AActor>(Blueprint->GeneratedClass, SpawnTransform, SpawnParams);
     if (NewActor)
     {
+        // Same as spawn_actor: an undirtied level drops the new actor on close.
+        NewActor->PostEditChange();
+        NewActor->GetOutermost()->MarkPackageDirty();
+
         return FUnrealMCPCommonUtils::ActorToJsonObject(NewActor, true);
     }
 

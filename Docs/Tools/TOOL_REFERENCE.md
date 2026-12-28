@@ -2,7 +2,7 @@
 
 **이 파일은 손으로 고치지 마세요.** `python Python/scripts/gen_tool_docs.py`로 다시 만듭니다.
 
-생성일 2026-12-27 · 등록된 도구 **55개** · 플러그인이 받는 커맨드 **61개**
+생성일 2026-12-28 · 등록된 도구 **56개** · 플러그인이 받는 커맨드 **62개**
 
 Docs/Tools/ 아래의 나머지 md 문서는 포크 시점(2026-07)에 멈춰 있습니다. 실제로 부를 수 있는 것이 무엇인지는 이 파일이 기준입니다.
 
@@ -46,7 +46,7 @@ Docs/Tools/ 아래의 나머지 md 문서는 포크 시점(2026-07)에 멈춰 �
 | `set_material_expression_property` | `material_path, node_name, property_name, value` | Set a property on a previously created node. |
 | `set_material_property` | `material_path, property_name, value` | Set a property on the Material asset itself (not a graph node). |
 
-## node_tools.py (23개)
+## node_tools.py (24개)
 
 | 도구 | 인자 | 설명 |
 |---|---|---|
@@ -73,6 +73,7 @@ Docs/Tools/ 아래의 나머지 md 문서는 포크 시점(2026-07)에 멈춰 �
 | `find_blueprint_nodes` | `blueprint_name, node_type, event_type, graph_name` | Find nodes in a Blueprint's graph. |
 | `list_blueprint_graphs` | `blueprint_name` | List the names of a Blueprint's event graphs, custom function graphs, and collapsed/ |
 | `set_blueprint_node_position` | `blueprint_name, node_id, node_position, graph_name` | Move an existing node to a new position in a Blueprint's graph. |
+| `set_blueprint_pin_default` | `blueprint_name, node_id, pin_name, value, graph_name` | Set the default value (the literal typed into the pin) on an existing node's input pin. |
 
 ## project_tools.py (1개)
 

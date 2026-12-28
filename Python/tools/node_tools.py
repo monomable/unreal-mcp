@@ -816,6 +816,68 @@ def register_blueprint_node_tools(mcp: FastMCP):
             return {"success": False, "message": error_msg}
 
     @mcp.tool()
+    def set_blueprint_pin_default(
+        ctx: Context,
+        blueprint_name: str,
+        node_id: str,
+        pin_name: str,
+        value: str,
+        graph_name: str = None
+    ) -> Dict[str, Any]:
+        """
+        Set the default value (the literal typed into the pin) on an existing node's input pin.
+        Use this instead of deleting the node and re-adding it with different params - that
+        loses every connection on the node and they all have to be wired again.
+
+        Args:
+            blueprint_name: Name of the target Blueprint
+            node_id: ID of the node that owns the pin (the GUID from find_blueprint_nodes)
+            pin_name: Name of the input pin to write
+            value: The literal, always as a string. "5", "2.5", "true", "Hello",
+                   an enum entry name, or - for object/class pins - a full object path
+                   ("/Game/Blueprints/BP_Door.BP_Door_C") or the exact asset name.
+                   Pass "None" to clear an object pin.
+            graph_name: Optional name of a custom function graph to target (e.g. "Enable").
+                        Defaults to the main EventGraph if omitted.
+
+        Returns:
+            Response with the value that actually landed on the pin, which the editor may
+            have normalised. Refused if the pin is connected (a connected pin ignores its
+            default), if the pin is an execution pin, or if there is no such input pin -
+            in which case the message lists the node's input pin names.
+        """
+        from unreal_mcp_server import get_unreal_connection
+
+        try:
+            params = {
+                "blueprint_name": blueprint_name,
+                "node_id": node_id,
+                "pin_name": pin_name,
+                "value": value,
+                "graph_name": graph_name
+            }
+
+            unreal = get_unreal_connection()
+            if not unreal:
+                logger.error("Failed to connect to Unreal Engine")
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+
+            logger.info(f"Setting default on node '{node_id}' pin '{pin_name}' in blueprint '{blueprint_name}'")
+            response = unreal.send_command("set_blueprint_pin_default", params)
+
+            if not response:
+                logger.error("No response from Unreal Engine")
+                return {"success": False, "message": "No response from Unreal Engine"}
+
+            logger.info(f"Set pin default response: {response}")
+            return response
+
+        except Exception as e:
+            error_msg = f"Error setting pin default: {e}"
+            logger.error(error_msg)
+            return {"success": False, "message": error_msg}
+
+    @mcp.tool()
     def delete_blueprint_node(
         ctx: Context,
         blueprint_name: str,

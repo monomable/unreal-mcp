@@ -714,6 +714,336 @@ UK2Node_Event* FUnrealMCPCommonUtils::FindExistingEventNode(UEdGraph* Graph, con
     return nullptr;
 }
 
+namespace
+{
+    /**
+     * Writes one JSON value into one property slot.
+     *
+     * PropertyAddr points at the property's own storage: the address inside the owning
+     * object for a plain property, or the address of a single element inside a TArray.
+     * Taking the address as a parameter is what lets the FArrayProperty branch reuse
+     * every scalar case below for its elements instead of duplicating them.
+     */
+    bool SetPropertyValueFromJson(FProperty* Property, void* PropertyAddr,
+                                  const TSharedPtr<FJsonValue>& Value,
+                                  const FString& PropertyName, FString& OutErrorMessage)
+    {
+        if (!Property || !PropertyAddr || !Value.IsValid())
+        {
+            OutErrorMessage = FString::Printf(TEXT("Invalid value for property %s"), *PropertyName);
+            return false;
+        }
+
+        // Handle different property types
+        if (Property->IsA<FBoolProperty>())
+        {
+            ((FBoolProperty*)Property)->SetPropertyValue(PropertyAddr, Value->AsBool());
+            return true;
+        }
+        else if (Property->IsA<FIntProperty>())
+        {
+            int32 IntValue = static_cast<int32>(Value->AsNumber());
+            FIntProperty* IntProperty = CastField<FIntProperty>(Property);
+            if (IntProperty)
+            {
+                IntProperty->SetPropertyValue(PropertyAddr, IntValue);
+                return true;
+            }
+        }
+        else if (Property->IsA<FFloatProperty>())
+        {
+            ((FFloatProperty*)Property)->SetPropertyValue(PropertyAddr, Value->AsNumber());
+            return true;
+        }
+        else if (Property->IsA<FDoubleProperty>())
+        {
+            // UE5 stores blueprint "float" values, and FVector components, as doubles.
+            // Without this branch those properties fall through to "unsupported type".
+            ((FDoubleProperty*)Property)->SetPropertyValue(PropertyAddr, Value->AsNumber());
+            return true;
+        }
+        else if (Property->IsA<FStrProperty>())
+        {
+            ((FStrProperty*)Property)->SetPropertyValue(PropertyAddr, Value->AsString());
+            return true;
+        }
+        else if (Property->IsA<FByteProperty>())
+        {
+            FByteProperty* ByteProp = CastField<FByteProperty>(Property);
+            UEnum* EnumDef = ByteProp ? ByteProp->GetIntPropertyEnum() : nullptr;
+        
+            // If this is a TEnumAsByte property (has associated enum)
+            if (EnumDef)
+            {
+                // Handle numeric value
+                if (Value->Type == EJson::Number)
+                {
+                    uint8 ByteValue = static_cast<uint8>(Value->AsNumber());
+                    ByteProp->SetPropertyValue(PropertyAddr, ByteValue);
+                
+                    UE_LOG(LogTemp, Display, TEXT("Setting enum property %s to numeric value: %d"), 
+                          *PropertyName, ByteValue);
+                    return true;
+                }
+                // Handle string enum value
+                else if (Value->Type == EJson::String)
+                {
+                    FString EnumValueName = Value->AsString();
+                
+                    // Try to convert numeric string to number first
+                    if (EnumValueName.IsNumeric())
+                    {
+                        uint8 ByteValue = FCString::Atoi(*EnumValueName);
+                        ByteProp->SetPropertyValue(PropertyAddr, ByteValue);
+                    
+                        UE_LOG(LogTemp, Display, TEXT("Setting enum property %s to numeric string value: %s -> %d"), 
+                              *PropertyName, *EnumValueName, ByteValue);
+                        return true;
+                    }
+                
+                    // Handle qualified enum names (e.g., "Player0" or "EAutoReceiveInput::Player0")
+                    if (EnumValueName.Contains(TEXT("::")))
+                    {
+                        EnumValueName.Split(TEXT("::"), nullptr, &EnumValueName);
+                    }
+                
+                    int64 EnumValue = EnumDef->GetValueByNameString(EnumValueName);
+                    if (EnumValue == INDEX_NONE)
+                    {
+                        // Try with full name as fallback
+                        EnumValue = EnumDef->GetValueByNameString(Value->AsString());
+                    }
+                
+                    if (EnumValue != INDEX_NONE)
+                    {
+                        ByteProp->SetPropertyValue(PropertyAddr, static_cast<uint8>(EnumValue));
+                    
+                        UE_LOG(LogTemp, Display, TEXT("Setting enum property %s to name value: %s -> %lld"), 
+                              *PropertyName, *EnumValueName, EnumValue);
+                        return true;
+                    }
+                    else
+                    {
+                        // Log all possible enum values for debugging
+                        UE_LOG(LogTemp, Warning, TEXT("Could not find enum value for '%s'. Available options:"), *EnumValueName);
+                        for (int32 i = 0; i < EnumDef->NumEnums(); i++)
+                        {
+                            UE_LOG(LogTemp, Warning, TEXT("  - %s (value: %d)"), 
+                                   *EnumDef->GetNameStringByIndex(i), EnumDef->GetValueByIndex(i));
+                        }
+                    
+                        OutErrorMessage = FString::Printf(TEXT("Could not find enum value for '%s'"), *EnumValueName);
+                        return false;
+                    }
+                }
+            }
+            else
+            {
+                // Regular byte property
+                uint8 ByteValue = static_cast<uint8>(Value->AsNumber());
+                ByteProp->SetPropertyValue(PropertyAddr, ByteValue);
+                return true;
+            }
+        }
+        else if (Property->IsA<FEnumProperty>())
+        {
+            FEnumProperty* EnumProp = CastField<FEnumProperty>(Property);
+            UEnum* EnumDef = EnumProp ? EnumProp->GetEnum() : nullptr;
+            FNumericProperty* UnderlyingNumericProp = EnumProp ? EnumProp->GetUnderlyingProperty() : nullptr;
+        
+            if (EnumDef && UnderlyingNumericProp)
+            {
+                // Handle numeric value
+                if (Value->Type == EJson::Number)
+                {
+                    int64 EnumValue = static_cast<int64>(Value->AsNumber());
+                    UnderlyingNumericProp->SetIntPropertyValue(PropertyAddr, EnumValue);
+                
+                    UE_LOG(LogTemp, Display, TEXT("Setting enum property %s to numeric value: %lld"), 
+                          *PropertyName, EnumValue);
+                    return true;
+                }
+                // Handle string enum value
+                else if (Value->Type == EJson::String)
+                {
+                    FString EnumValueName = Value->AsString();
+                
+                    // Try to convert numeric string to number first
+                    if (EnumValueName.IsNumeric())
+                    {
+                        int64 EnumValue = FCString::Atoi64(*EnumValueName);
+                        UnderlyingNumericProp->SetIntPropertyValue(PropertyAddr, EnumValue);
+                    
+                        UE_LOG(LogTemp, Display, TEXT("Setting enum property %s to numeric string value: %s -> %lld"), 
+                              *PropertyName, *EnumValueName, EnumValue);
+                        return true;
+                    }
+                
+                    // Handle qualified enum names
+                    if (EnumValueName.Contains(TEXT("::")))
+                    {
+                        EnumValueName.Split(TEXT("::"), nullptr, &EnumValueName);
+                    }
+                
+                    int64 EnumValue = EnumDef->GetValueByNameString(EnumValueName);
+                    if (EnumValue == INDEX_NONE)
+                    {
+                        // Try with full name as fallback
+                        EnumValue = EnumDef->GetValueByNameString(Value->AsString());
+                    }
+                
+                    if (EnumValue != INDEX_NONE)
+                    {
+                        UnderlyingNumericProp->SetIntPropertyValue(PropertyAddr, EnumValue);
+                    
+                        UE_LOG(LogTemp, Display, TEXT("Setting enum property %s to name value: %s -> %lld"), 
+                              *PropertyName, *EnumValueName, EnumValue);
+                        return true;
+                    }
+                    else
+                    {
+                        // Log all possible enum values for debugging
+                        UE_LOG(LogTemp, Warning, TEXT("Could not find enum value for '%s'. Available options:"), *EnumValueName);
+                        for (int32 i = 0; i < EnumDef->NumEnums(); i++)
+                        {
+                            UE_LOG(LogTemp, Warning, TEXT("  - %s (value: %d)"), 
+                                   *EnumDef->GetNameStringByIndex(i), EnumDef->GetValueByIndex(i));
+                        }
+                    
+                        OutErrorMessage = FString::Printf(TEXT("Could not find enum value for '%s'"), *EnumValueName);
+                        return false;
+                    }
+                }
+            }
+        }
+        else if (Property->IsA<FNameProperty>())
+        {
+            ((FNameProperty*)Property)->SetPropertyValue(PropertyAddr, FName(*Value->AsString()));
+            return true;
+        }
+        else if (Property->IsA<FStructProperty>())
+        {
+            FStructProperty* StructProperty = CastField<FStructProperty>(Property);
+            UScriptStruct* Struct = StructProperty->Struct;
+
+            // Accept either a JSON array [x,y,z,w] or an object {"r":..,"g":..,"b":..,"a":..}/{"x":..,"y":..,"z":..}
+            auto GetComponent = [&Value](int32 Index, const TCHAR* ObjectKeyA, const TCHAR* ObjectKeyB, double Default) -> double
+            {
+                const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
+                if (Value->TryGetArray(Arr) && Arr->IsValidIndex(Index))
+                {
+                    return (*Arr)[Index]->AsNumber();
+                }
+                const TSharedPtr<FJsonObject>* Obj = nullptr;
+                if (Value->TryGetObject(Obj))
+                {
+                    double Out = Default;
+                    if (ObjectKeyA && (*Obj)->TryGetNumberField(ObjectKeyA, Out)) return Out;
+                    if (ObjectKeyB && (*Obj)->TryGetNumberField(ObjectKeyB, Out)) return Out;
+                }
+                return Default;
+            };
+
+            if (Struct == TBaseStructure<FLinearColor>::Get())
+            {
+                FLinearColor ColorValue(
+                    GetComponent(0, TEXT("r"), TEXT("R"), 0.0),
+                    GetComponent(1, TEXT("g"), TEXT("G"), 0.0),
+                    GetComponent(2, TEXT("b"), TEXT("B"), 0.0),
+                    GetComponent(3, TEXT("a"), TEXT("A"), 1.0));
+                StructProperty->CopySingleValue(PropertyAddr, &ColorValue);
+                return true;
+            }
+            else if (Struct == TBaseStructure<FVector2D>::Get())
+            {
+                FVector2D VecValue(
+                    GetComponent(0, TEXT("x"), TEXT("X"), 0.0),
+                    GetComponent(1, TEXT("y"), TEXT("Y"), 0.0));
+                StructProperty->CopySingleValue(PropertyAddr, &VecValue);
+                return true;
+            }
+            else if (Struct == TBaseStructure<FVector>::Get())
+            {
+                FVector VecValue(
+                    GetComponent(0, TEXT("x"), TEXT("X"), 0.0),
+                    GetComponent(1, TEXT("y"), TEXT("Y"), 0.0),
+                    GetComponent(2, TEXT("z"), TEXT("Z"), 0.0));
+                StructProperty->CopySingleValue(PropertyAddr, &VecValue);
+                return true;
+            }
+
+            OutErrorMessage = FString::Printf(TEXT("Unsupported struct type: %s for property %s"),
+                                            *Struct->GetName(), *PropertyName);
+            return false;
+        }
+        else if (FArrayProperty* ArrayProperty = CastField<FArrayProperty>(Property))
+        {
+            const TArray<TSharedPtr<FJsonValue>>* JsonArray = nullptr;
+            if (!Value->TryGetArray(JsonArray) || !JsonArray)
+            {
+                OutErrorMessage = FString::Printf(TEXT("Property %s is an array - pass a JSON array"), *PropertyName);
+                return false;
+            }
+
+            FProperty* InnerProperty = ArrayProperty->Inner;
+            if (!InnerProperty)
+            {
+                OutErrorMessage = FString::Printf(TEXT("Array property %s has no element type"), *PropertyName);
+                return false;
+            }
+
+            // Size the array to the incoming list, then run each element through the same
+            // scalar branches above. That is what makes TArray<FName> (an actor's Tags),
+            // TArray<FString>, TArray<int32> and TArray<float> work without special cases.
+            FScriptArrayHelper ArrayHelper(ArrayProperty, PropertyAddr);
+            ArrayHelper.Resize(JsonArray->Num());
+
+            for (int32 Index = 0; Index < JsonArray->Num(); ++Index)
+            {
+                const FString ElementName = FString::Printf(TEXT("%s[%d]"), *PropertyName, Index);
+                if (!SetPropertyValueFromJson(InnerProperty, ArrayHelper.GetRawPtr(Index),
+                                              (*JsonArray)[Index], ElementName, OutErrorMessage))
+                {
+                    // The recursive call already names the element type it could not handle.
+                    // Say that the array was left half-written, so the caller re-sends the
+                    // whole list rather than assuming nothing happened.
+                    OutErrorMessage = FString::Printf(
+                        TEXT("%s. Array %s was resized to %d and elements before index %d were written."),
+                        *OutErrorMessage, *PropertyName, JsonArray->Num(), Index);
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        else if (Property->IsA<FObjectProperty>() || Property->IsA<FSoftObjectProperty>())
+        {
+            FString AssetPath = Value->AsString();
+            UObject* Asset = UEditorAssetLibrary::LoadAsset(AssetPath);
+            if (!Asset)
+            {
+                OutErrorMessage = FString::Printf(TEXT("Could not load asset '%s' for property %s"), *AssetPath, *PropertyName);
+                return false;
+            }
+
+            if (FObjectProperty* ObjectProperty = CastField<FObjectProperty>(Property))
+            {
+                ObjectProperty->SetObjectPropertyValue(PropertyAddr, Asset);
+                return true;
+            }
+            if (FSoftObjectProperty* SoftObjectProperty = CastField<FSoftObjectProperty>(Property))
+            {
+                SoftObjectProperty->SetObjectPropertyValue(PropertyAddr, Asset);
+                return true;
+            }
+        }
+
+        OutErrorMessage = FString::Printf(TEXT("Unsupported property type: %s for property %s"),
+                                        *Property->GetClass()->GetName(), *PropertyName);
+        return false;
+    }
+}
+
 bool FUnrealMCPCommonUtils::SetObjectProperty(UObject* Object, const FString& PropertyName, 
                                      const TSharedPtr<FJsonValue>& Value, FString& OutErrorMessage)
 {
@@ -730,268 +1060,8 @@ bool FUnrealMCPCommonUtils::SetObjectProperty(UObject* Object, const FString& Pr
         return false;
     }
 
-    void* PropertyAddr = Property->ContainerPtrToValuePtr<void>(Object);
-    
-    // Handle different property types
-    if (Property->IsA<FBoolProperty>())
-    {
-        ((FBoolProperty*)Property)->SetPropertyValue(PropertyAddr, Value->AsBool());
-        return true;
-    }
-    else if (Property->IsA<FIntProperty>())
-    {
-        int32 IntValue = static_cast<int32>(Value->AsNumber());
-        FIntProperty* IntProperty = CastField<FIntProperty>(Property);
-        if (IntProperty)
-        {
-            IntProperty->SetPropertyValue_InContainer(Object, IntValue);
-            return true;
-        }
-    }
-    else if (Property->IsA<FFloatProperty>())
-    {
-        ((FFloatProperty*)Property)->SetPropertyValue(PropertyAddr, Value->AsNumber());
-        return true;
-    }
-    else if (Property->IsA<FStrProperty>())
-    {
-        ((FStrProperty*)Property)->SetPropertyValue(PropertyAddr, Value->AsString());
-        return true;
-    }
-    else if (Property->IsA<FByteProperty>())
-    {
-        FByteProperty* ByteProp = CastField<FByteProperty>(Property);
-        UEnum* EnumDef = ByteProp ? ByteProp->GetIntPropertyEnum() : nullptr;
-        
-        // If this is a TEnumAsByte property (has associated enum)
-        if (EnumDef)
-        {
-            // Handle numeric value
-            if (Value->Type == EJson::Number)
-            {
-                uint8 ByteValue = static_cast<uint8>(Value->AsNumber());
-                ByteProp->SetPropertyValue(PropertyAddr, ByteValue);
-                
-                UE_LOG(LogTemp, Display, TEXT("Setting enum property %s to numeric value: %d"), 
-                      *PropertyName, ByteValue);
-                return true;
-            }
-            // Handle string enum value
-            else if (Value->Type == EJson::String)
-            {
-                FString EnumValueName = Value->AsString();
-                
-                // Try to convert numeric string to number first
-                if (EnumValueName.IsNumeric())
-                {
-                    uint8 ByteValue = FCString::Atoi(*EnumValueName);
-                    ByteProp->SetPropertyValue(PropertyAddr, ByteValue);
-                    
-                    UE_LOG(LogTemp, Display, TEXT("Setting enum property %s to numeric string value: %s -> %d"), 
-                          *PropertyName, *EnumValueName, ByteValue);
-                    return true;
-                }
-                
-                // Handle qualified enum names (e.g., "Player0" or "EAutoReceiveInput::Player0")
-                if (EnumValueName.Contains(TEXT("::")))
-                {
-                    EnumValueName.Split(TEXT("::"), nullptr, &EnumValueName);
-                }
-                
-                int64 EnumValue = EnumDef->GetValueByNameString(EnumValueName);
-                if (EnumValue == INDEX_NONE)
-                {
-                    // Try with full name as fallback
-                    EnumValue = EnumDef->GetValueByNameString(Value->AsString());
-                }
-                
-                if (EnumValue != INDEX_NONE)
-                {
-                    ByteProp->SetPropertyValue(PropertyAddr, static_cast<uint8>(EnumValue));
-                    
-                    UE_LOG(LogTemp, Display, TEXT("Setting enum property %s to name value: %s -> %lld"), 
-                          *PropertyName, *EnumValueName, EnumValue);
-                    return true;
-                }
-                else
-                {
-                    // Log all possible enum values for debugging
-                    UE_LOG(LogTemp, Warning, TEXT("Could not find enum value for '%s'. Available options:"), *EnumValueName);
-                    for (int32 i = 0; i < EnumDef->NumEnums(); i++)
-                    {
-                        UE_LOG(LogTemp, Warning, TEXT("  - %s (value: %d)"), 
-                               *EnumDef->GetNameStringByIndex(i), EnumDef->GetValueByIndex(i));
-                    }
-                    
-                    OutErrorMessage = FString::Printf(TEXT("Could not find enum value for '%s'"), *EnumValueName);
-                    return false;
-                }
-            }
-        }
-        else
-        {
-            // Regular byte property
-            uint8 ByteValue = static_cast<uint8>(Value->AsNumber());
-            ByteProp->SetPropertyValue(PropertyAddr, ByteValue);
-            return true;
-        }
-    }
-    else if (Property->IsA<FEnumProperty>())
-    {
-        FEnumProperty* EnumProp = CastField<FEnumProperty>(Property);
-        UEnum* EnumDef = EnumProp ? EnumProp->GetEnum() : nullptr;
-        FNumericProperty* UnderlyingNumericProp = EnumProp ? EnumProp->GetUnderlyingProperty() : nullptr;
-        
-        if (EnumDef && UnderlyingNumericProp)
-        {
-            // Handle numeric value
-            if (Value->Type == EJson::Number)
-            {
-                int64 EnumValue = static_cast<int64>(Value->AsNumber());
-                UnderlyingNumericProp->SetIntPropertyValue(PropertyAddr, EnumValue);
-                
-                UE_LOG(LogTemp, Display, TEXT("Setting enum property %s to numeric value: %lld"), 
-                      *PropertyName, EnumValue);
-                return true;
-            }
-            // Handle string enum value
-            else if (Value->Type == EJson::String)
-            {
-                FString EnumValueName = Value->AsString();
-                
-                // Try to convert numeric string to number first
-                if (EnumValueName.IsNumeric())
-                {
-                    int64 EnumValue = FCString::Atoi64(*EnumValueName);
-                    UnderlyingNumericProp->SetIntPropertyValue(PropertyAddr, EnumValue);
-                    
-                    UE_LOG(LogTemp, Display, TEXT("Setting enum property %s to numeric string value: %s -> %lld"), 
-                          *PropertyName, *EnumValueName, EnumValue);
-                    return true;
-                }
-                
-                // Handle qualified enum names
-                if (EnumValueName.Contains(TEXT("::")))
-                {
-                    EnumValueName.Split(TEXT("::"), nullptr, &EnumValueName);
-                }
-                
-                int64 EnumValue = EnumDef->GetValueByNameString(EnumValueName);
-                if (EnumValue == INDEX_NONE)
-                {
-                    // Try with full name as fallback
-                    EnumValue = EnumDef->GetValueByNameString(Value->AsString());
-                }
-                
-                if (EnumValue != INDEX_NONE)
-                {
-                    UnderlyingNumericProp->SetIntPropertyValue(PropertyAddr, EnumValue);
-                    
-                    UE_LOG(LogTemp, Display, TEXT("Setting enum property %s to name value: %s -> %lld"), 
-                          *PropertyName, *EnumValueName, EnumValue);
-                    return true;
-                }
-                else
-                {
-                    // Log all possible enum values for debugging
-                    UE_LOG(LogTemp, Warning, TEXT("Could not find enum value for '%s'. Available options:"), *EnumValueName);
-                    for (int32 i = 0; i < EnumDef->NumEnums(); i++)
-                    {
-                        UE_LOG(LogTemp, Warning, TEXT("  - %s (value: %d)"), 
-                               *EnumDef->GetNameStringByIndex(i), EnumDef->GetValueByIndex(i));
-                    }
-                    
-                    OutErrorMessage = FString::Printf(TEXT("Could not find enum value for '%s'"), *EnumValueName);
-                    return false;
-                }
-            }
-        }
-    }
-    else if (Property->IsA<FNameProperty>())
-    {
-        ((FNameProperty*)Property)->SetPropertyValue(PropertyAddr, FName(*Value->AsString()));
-        return true;
-    }
-    else if (Property->IsA<FStructProperty>())
-    {
-        FStructProperty* StructProperty = CastField<FStructProperty>(Property);
-        UScriptStruct* Struct = StructProperty->Struct;
-
-        // Accept either a JSON array [x,y,z,w] or an object {"r":..,"g":..,"b":..,"a":..}/{"x":..,"y":..,"z":..}
-        auto GetComponent = [&Value](int32 Index, const TCHAR* ObjectKeyA, const TCHAR* ObjectKeyB, double Default) -> double
-        {
-            const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
-            if (Value->TryGetArray(Arr) && Arr->IsValidIndex(Index))
-            {
-                return (*Arr)[Index]->AsNumber();
-            }
-            const TSharedPtr<FJsonObject>* Obj = nullptr;
-            if (Value->TryGetObject(Obj))
-            {
-                double Out = Default;
-                if (ObjectKeyA && (*Obj)->TryGetNumberField(ObjectKeyA, Out)) return Out;
-                if (ObjectKeyB && (*Obj)->TryGetNumberField(ObjectKeyB, Out)) return Out;
-            }
-            return Default;
-        };
-
-        if (Struct == TBaseStructure<FLinearColor>::Get())
-        {
-            FLinearColor ColorValue(
-                GetComponent(0, TEXT("r"), TEXT("R"), 0.0),
-                GetComponent(1, TEXT("g"), TEXT("G"), 0.0),
-                GetComponent(2, TEXT("b"), TEXT("B"), 0.0),
-                GetComponent(3, TEXT("a"), TEXT("A"), 1.0));
-            StructProperty->CopySingleValue(PropertyAddr, &ColorValue);
-            return true;
-        }
-        else if (Struct == TBaseStructure<FVector2D>::Get())
-        {
-            FVector2D VecValue(
-                GetComponent(0, TEXT("x"), TEXT("X"), 0.0),
-                GetComponent(1, TEXT("y"), TEXT("Y"), 0.0));
-            StructProperty->CopySingleValue(PropertyAddr, &VecValue);
-            return true;
-        }
-        else if (Struct == TBaseStructure<FVector>::Get())
-        {
-            FVector VecValue(
-                GetComponent(0, TEXT("x"), TEXT("X"), 0.0),
-                GetComponent(1, TEXT("y"), TEXT("Y"), 0.0),
-                GetComponent(2, TEXT("z"), TEXT("Z"), 0.0));
-            StructProperty->CopySingleValue(PropertyAddr, &VecValue);
-            return true;
-        }
-
-        OutErrorMessage = FString::Printf(TEXT("Unsupported struct type: %s for property %s"),
-                                        *Struct->GetName(), *PropertyName);
-        return false;
-    }
-    else if (Property->IsA<FObjectProperty>() || Property->IsA<FSoftObjectProperty>())
-    {
-        FString AssetPath = Value->AsString();
-        UObject* Asset = UEditorAssetLibrary::LoadAsset(AssetPath);
-        if (!Asset)
-        {
-            OutErrorMessage = FString::Printf(TEXT("Could not load asset '%s' for property %s"), *AssetPath, *PropertyName);
-            return false;
-        }
-
-        if (FObjectProperty* ObjectProperty = CastField<FObjectProperty>(Property))
-        {
-            ObjectProperty->SetObjectPropertyValue(PropertyAddr, Asset);
-            return true;
-        }
-        if (FSoftObjectProperty* SoftObjectProperty = CastField<FSoftObjectProperty>(Property))
-        {
-            SoftObjectProperty->SetObjectPropertyValue(PropertyAddr, Asset);
-            return true;
-        }
-    }
-
-    OutErrorMessage = FString::Printf(TEXT("Unsupported property type: %s for property %s"),
-                                    *Property->GetClass()->GetName(), *PropertyName);
-    return false;
+    return SetPropertyValueFromJson(Property, Property->ContainerPtrToValuePtr<void>(Object),
+                                    Value, PropertyName, OutErrorMessage);
 }
 // ---------------------------------------------------------------------------
 // Pin-type utilities (added 2026-12-06)

@@ -117,6 +117,10 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleCommand(const FSt
     {
         return HandleDeleteBlueprintNode(Params);
     }
+    else if (CommandType == TEXT("set_blueprint_pin_default"))
+    {
+        return HandleSetBlueprintPinDefault(Params);
+    }
     else if (CommandType == TEXT("set_blueprint_node_position"))
     {
         return HandleSetBlueprintNodePosition(Params);
@@ -1507,6 +1511,222 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleBreakBlueprintPin
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetBoolField(TEXT("success"), true);
+    return ResultObj;
+}
+
+TSharedPtr<FJsonObject> FUnrealMCPBlueprintNodeCommands::HandleSetBlueprintPinDefault(const TSharedPtr<FJsonObject>& Params)
+{
+    FString BlueprintName;
+    if (!Params->TryGetStringField(TEXT("blueprint_name"), BlueprintName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'blueprint_name' parameter"));
+    }
+
+    FString NodeId;
+    if (!Params->TryGetStringField(TEXT("node_id"), NodeId))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'node_id' parameter"));
+    }
+
+    FString PinName;
+    if (!Params->TryGetStringField(TEXT("pin_name"), PinName))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'pin_name' parameter"));
+    }
+
+    FString Value;
+    if (!Params->TryGetStringField(TEXT("value"), Value))
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Missing 'value' parameter"));
+    }
+
+    FString GraphName;
+    Params->TryGetStringField(TEXT("graph_name"), GraphName);
+
+    UBlueprint* Blueprint = FUnrealMCPCommonUtils::FindBlueprint(BlueprintName);
+    if (!Blueprint)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
+    }
+
+    UEdGraph* TargetGraph = FUnrealMCPCommonUtils::FindGraph(Blueprint, GraphName);
+    if (!TargetGraph)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Graph not found: %s"), *GraphName));
+    }
+
+    UEdGraphNode* Node = nullptr;
+    for (UEdGraphNode* Candidate : TargetGraph->Nodes)
+    {
+        if (Candidate && Candidate->NodeGuid.ToString() == NodeId)
+        {
+            Node = Candidate;
+            break;
+        }
+    }
+
+    if (!Node)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Node not found: %s"), *NodeId));
+    }
+
+    // Only input pins carry a literal - an output pin's default is never read.
+    UEdGraphPin* Pin = FUnrealMCPCommonUtils::FindPin(Node, PinName, EGPD_Input);
+    if (!Pin)
+    {
+        FString InputPinNames;
+        for (UEdGraphPin* Candidate : Node->Pins)
+        {
+            if (Candidate && Candidate->Direction == EGPD_Input)
+            {
+                if (!InputPinNames.IsEmpty())
+                {
+                    InputPinNames += TEXT(", ");
+                }
+                InputPinNames += Candidate->PinName.ToString();
+            }
+        }
+
+        if (InputPinNames.IsEmpty())
+        {
+            InputPinNames = TEXT("(none)");
+        }
+
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(
+            TEXT("Input pin '%s' not found on node %s. Input pins on this node: %s"),
+            *PinName, *NodeId, *InputPinNames));
+    }
+
+    if (Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(
+            TEXT("Pin '%s' is an execution pin and has no default value."), *PinName));
+    }
+
+    // A connected pin takes its value from the wire and ignores the literal behind it,
+    // so writing one here would report success and change nothing observable.
+    if (Pin->LinkedTo.Num() > 0)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(
+            TEXT("Pin '%s' is connected (%d link(s)), so its default value would be ignored. ")
+            TEXT("Call break_blueprint_pin_links on this pin first if you want a literal instead."),
+            *PinName, Pin->LinkedTo.Num()));
+    }
+
+    const UEdGraphSchema_K2* K2Schema = Cast<const UEdGraphSchema_K2>(TargetGraph->GetSchema());
+    if (!K2Schema)
+    {
+        return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to get the K2 schema for the target graph"));
+    }
+
+    const FName PinCategory = Pin->PinType.PinCategory;
+    const bool bIsObjectLike =
+        PinCategory == UEdGraphSchema_K2::PC_Object ||
+        PinCategory == UEdGraphSchema_K2::PC_Class ||
+        PinCategory == UEdGraphSchema_K2::PC_SoftObject ||
+        PinCategory == UEdGraphSchema_K2::PC_SoftClass ||
+        PinCategory == UEdGraphSchema_K2::PC_Interface;
+
+    // Resolve everything that can fail before touching the node, so a bad request
+    // leaves no half-applied transaction behind.
+    UObject* NewDefaultObject = nullptr;
+    if (bIsObjectLike && !Value.IsEmpty() && !Value.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+    {
+        const bool bWantsClass =
+            PinCategory == UEdGraphSchema_K2::PC_Class || PinCategory == UEdGraphSchema_K2::PC_SoftClass;
+
+        if (bWantsClass)
+        {
+            UClass* FoundClass = UClass::TryFindTypeSlow<UClass>(Value);
+            if (!FoundClass)
+            {
+                FoundClass = LoadObject<UClass>(nullptr, *Value);
+            }
+            if (!FoundClass)
+            {
+                if (UBlueprint* ValueBlueprint = Cast<UBlueprint>(
+                        FUnrealMCPCommonUtils::FindAssetByNameOrPath(Value, UBlueprint::StaticClass())))
+                {
+                    FoundClass = ValueBlueprint->GeneratedClass;
+                }
+            }
+            NewDefaultObject = FoundClass;
+        }
+        else
+        {
+            NewDefaultObject = FUnrealMCPCommonUtils::FindAssetByNameOrPath(
+                Value, Cast<UClass>(Pin->PinType.PinSubCategoryObject.Get()));
+        }
+
+        if (!NewDefaultObject)
+        {
+            return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(
+                TEXT("Pin '%s' takes an object reference, but '%s' could not be resolved. ")
+                TEXT("Pass a full object path or the exact asset name."),
+                *PinName, *Value));
+        }
+    }
+
+    if (!bIsObjectLike && PinCategory != UEdGraphSchema_K2::PC_Text)
+    {
+        // Validate first, so a bad literal comes back as an explanation instead of as a
+        // pin that quietly kept its old value: TrySetDefaultValue below drops anything
+        // the schema rejects without saying so. Convert the string the same way it does
+        // before validating, or well-formed values would be refused here.
+        FString ConvertedValue;
+        TObjectPtr<UObject> ConvertedObject = nullptr;
+        FText ConvertedText;
+        K2Schema->GetPinDefaultValuesFromString(Pin->PinType, Pin->GetOwningNodeUnchecked(), Value,
+                                                ConvertedValue, ConvertedObject, ConvertedText,
+                                                /*bPreserveTextIdentity*/ false);
+
+        const FString ValidationError = K2Schema->IsPinDefaultValid(Pin, ConvertedValue, ConvertedObject, ConvertedText);
+        if (!ValidationError.IsEmpty())
+        {
+            return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(
+                TEXT("'%s' is not a valid default for pin '%s': %s"), *Value, *PinName, *ValidationError));
+        }
+    }
+
+    Node->Modify();
+    Pin->Modify();
+
+    if (bIsObjectLike)
+    {
+        // Object and class pins keep their literal in DefaultObject - DefaultValue stays
+        // empty for them, which is why find_blueprint_nodes reports DefaultObject's path.
+        K2Schema->TrySetDefaultObject(*Pin, NewDefaultObject);
+
+        if (Pin->DefaultObject != NewDefaultObject)
+        {
+            return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(
+                TEXT("The editor refused '%s' as the default for pin '%s' - wrong type for this pin?"),
+                *Value, *PinName));
+        }
+    }
+    else if (PinCategory == UEdGraphSchema_K2::PC_Text)
+    {
+        K2Schema->TrySetDefaultText(*Pin, FText::FromString(Value));
+    }
+    else
+    {
+        K2Schema->TrySetDefaultValue(*Pin, Value);
+    }
+
+    FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+
+    // Refresh an already-open graph editor tab so the new literal shows immediately.
+    TargetGraph->NotifyGraphChanged();
+
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetBoolField(TEXT("success"), true);
+    ResultObj->SetStringField(TEXT("node_id"), NodeId);
+    ResultObj->SetStringField(TEXT("pin_name"), Pin->PinName.ToString());
+    ResultObj->SetStringField(TEXT("pin_category"), PinCategory.ToString());
+    // Echo what actually landed on the pin: the schema normalises some literals
+    // (float formatting, enum casing), so this is not always the string that was sent.
+    ResultObj->SetStringField(TEXT("default_value"),
+        Pin->DefaultObject ? Pin->DefaultObject->GetPathName() : Pin->DefaultValue);
     return ResultObj;
 }
 
